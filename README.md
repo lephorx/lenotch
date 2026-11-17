@@ -25,6 +25,17 @@ A black SwiftUI notch for MacBooks with a Now Playing live activity.
 
 Custom AI usage providers (with their own logos) can be added in Settings or as config files: see [docs/provider-config.md](docs/provider-config.md).
 
+## Install
+
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install --cask lephorx/tap/lenotch
+```
+
+Or download `Lenotch.dmg` from the [latest release](https://github.com/lephorx/lenotch/releases/latest)
+and drag Lenotch to Applications. Lenotch updates itself either way.
+
 ## Windows
 
 Lenotch also runs on Windows 10 (2004+) and 11 as a single `Lenotch.exe`: download it from the
@@ -87,8 +98,12 @@ Tag the commit on `main` after merging `dev`:
 git tag v2.3 origin/main && git push origin v2.3
 ```
 
-The app is ad-hoc signed, not notarized, so macOS blocks the first launch. Open it with
-right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/Lenotch.app`.
+The `homebrew` job then points the cask in [lephorx/homebrew-tap](https://github.com/lephorx/homebrew-tap)
+at the new release, pushing with the tap's write deploy key (the `HOMEBREW_TAP_DEPLOY_KEY` Actions secret).
+
+The app is ad-hoc signed, not notarized, so macOS blocks the first launch of the DMG download. Open it with
+right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/Lenotch.app`
+(the Homebrew cask does this for you).
 
 ## Project structure
 
