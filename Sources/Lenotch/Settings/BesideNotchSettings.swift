@@ -26,7 +26,8 @@ struct VolumeBrightnessSettings: View {
     }
 }
 
-/// The orange/green outline while an app uses the microphone or camera.
+/// The orange/green outline while an app uses the microphone or camera, and the
+/// list of apps using the microphone.
 struct MicCameraSettings: View {
     @Bindable var settings: AppSettings
 
@@ -36,13 +37,17 @@ struct MicCameraSettings: View {
                 Toggle("Outline while in use", isOn: $settings.showPrivacyIndicator)
                 Toggle("Glow", isOn: $settings.privacyGlow)
                     .disabled(!settings.showPrivacyIndicator)
+            } header: {
+                Text("Outline")
             } footer: {
                 Text("Orange around the notch while an app uses the microphone, green for the camera, both during a video call. The glow adds a soft halo. No permission needed.")
             }
             Section {
-                Toggle("Show which apps use the microphone", isOn: $settings.showMicApps)
+                Toggle("Microphone button in the open notch", isOn: $settings.showMicApps)
+            } header: {
+                Text("Which Apps")
             } footer: {
-                Text("While the microphone is on, the open notch's header shows the apps recording from it. Click it to switch to that app.")
+                Text("While the microphone is on, a mic button appears in the open notch's header. Click it to see every app recording from it, and click an app to switch to it.")
             }
         }
         .formStyle(.grouped)

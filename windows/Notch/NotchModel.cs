@@ -80,6 +80,8 @@ public sealed class NotchModel
     /// Briefly showing the current song under the closed notch.
     public bool IsPeeking { get; set; }
     public bool IsTimerPanelVisible { get; set; }
+    /// The list of apps using the microphone, dropped down from the header's mic button.
+    public bool IsMicListVisible { get; set; }
     /// A timer just ended: the notch folds down with a ringing bell.
     public bool IsTimerFinished { get; set; }
     /// Transfer speed while a download or upload runs (nil when quiet).
@@ -126,7 +128,7 @@ public sealed class NotchModel
     public bool ShowsNetwork => Settings.ShowNetworkSpeed && Network != null;
     public bool ShowsCrypto => Settings.ShowCrypto && Services.Crypto.Prices.Count > 0;
     public bool ShowsPrivacy => Settings.ShowPrivacyIndicator && !Privacy.IsEmpty;
-    /// The open notch's header names the apps recording from the microphone.
+    /// The open notch's header has a mic button listing the apps recording from it.
     public bool ShowsMicApps => Settings.ShowMicApps && Privacy.IsMicOn;
     public bool ShowsLiveActivity => Settings.ShowLiveActivity && Media.Track != null && Media.IsPlaying;
     public bool ShowsCalendar => Settings.ShowCalendar;
@@ -211,6 +213,12 @@ public sealed class NotchModel
         var pages = Pages;
         var index = pages.IndexOf(VisiblePage) + offset;
         if (index >= 0 && index < pages.Count) Select(pages[index]);
+    }
+
+    public void ToggleMicList()
+    {
+        IsMicListVisible = !IsMicListVisible;
+        PageChanged?.Invoke();
     }
 
     public void ToggleTimerPanel()

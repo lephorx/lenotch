@@ -94,11 +94,12 @@ public sealed class DebugHooks
                 notch.Model.Timer.Start(seconds, notch.Model.Settings.TimerSilent);
                 break;
             case "privacy" when parts.Length >= 2:
-                // Fakes mic/camera use: privacy mic|cam|both|off [app name]
+                // Fakes mic/camera use: privacy mic|cam|both|off [app names, comma-separated]
                 notch.Model.Privacy = new PrivacyActivity(parts[1] is "mic" or "both", parts[1] is "cam" or "both",
-                    parts.Length > 2 ? string.Join(" ", parts.Skip(2)) : "");
+                    parts.Length > 2 ? string.Join(" ", parts.Skip(2)).Replace(",", "\n") : "");
                 notch.Update();
                 break;
+            case "miclist": notch.Model.ToggleMicList(); break;
             case "timerpanel": notch.Model.ToggleTimerPanel(); break;
             case "ai" when parts.Length == 2: notch.Model.Settings.AIUsageEnabled = parts[1] == "on"; break;
             case "settings": openSettings(parts.Length > 1 ? parts[1] : null); break;
