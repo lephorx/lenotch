@@ -39,6 +39,11 @@ struct MicCameraSettings: View {
             } footer: {
                 Text("Orange around the notch while an app uses the microphone, green for the camera, both during a video call. The glow adds a soft halo. No permission needed.")
             }
+            Section {
+                Toggle("Show which apps use the microphone", isOn: $settings.showMicApps)
+            } footer: {
+                Text("While the microphone is on, the open notch's header shows the apps recording from it. Click it to switch to that app.")
+            }
         }
         .formStyle(.grouped)
     }

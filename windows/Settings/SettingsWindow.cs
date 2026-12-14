@@ -403,7 +403,9 @@ public sealed class SettingsWindow : Window
         yield return Group(null,
             Toggle("Outline the notch while the mic or camera is on", "Orange for the microphone, green for the camera.",
                 () => Settings.ShowPrivacyIndicator, v => Settings.ShowPrivacyIndicator = v),
-            Toggle("Glow outside the notch", null, () => Settings.PrivacyGlow, v => Settings.PrivacyGlow = v));
+            Toggle("Glow outside the notch", null, () => Settings.PrivacyGlow, v => Settings.PrivacyGlow = v),
+            Toggle("Show which apps use the microphone", "While the microphone is on, the open notch's header names the apps recording from it.",
+                () => Settings.ShowMicApps, v => Settings.ShowMicApps = v));
     }
 
     private IEnumerable<UIElement> NetworkPage()

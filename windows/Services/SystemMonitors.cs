@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -158,10 +159,13 @@ public sealed class NetworkMonitor
         : $"{bytesPerSecond / 1000:0} KB/s";
 }
 
-public sealed record PrivacyActivity(bool IsMicOn, bool IsCameraOn)
+/// `MicApps`: names of the apps recording from the microphone, one per line
+/// (a string so the record still compares by value).
+public sealed record PrivacyActivity(bool IsMicOn, bool IsCameraOn, string MicApps = "")
 {
     public static readonly PrivacyActivity None = new(false, false);
     public bool IsEmpty => !IsMicOn && !IsCameraOn;
+    public string[] MicAppNames => MicApps.Split('\n', StringSplitOptions.RemoveEmptyEntries);
 }
 
 /// Whether any app uses the microphone or camera right now, from the same records
@@ -190,7 +194,11 @@ public sealed class PrivacyMonitor
         }
     }
 
-    private void Poll() => Publish(new PrivacyActivity(InUse("microphone"), InUse("webcam")));
+    private void Poll()
+    {
+        var micApps = ActiveApps("microphone");
+        Publish(new PrivacyActivity(micApps.Count > 0, ActiveApps("webcam").Count > 0, string.Join("\n", micApps.Distinct())));
+    }
 
     private void Publish(PrivacyActivity activity)
     {
@@ -201,36 +209,63 @@ public sealed class PrivacyMonitor
 
     private static readonly string OwnExe = (Environment.ProcessPath ?? "").Replace('\\', '#');
 
-    private static bool InUse(string capability)
+    /// Display names of the apps using the device now (empty when none).
+    private static List<string> ActiveApps(string capability)
     {
+        var apps = new List<string>();
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(Root + capability);
-            if (key == null) return false;
-            return AnyActive(key) || (key.OpenSubKey("NonPackaged") is { } desktop && Using(desktop, AnyActive));
+            if (key == null) return apps;
+            AddActive(key, packaged: true, apps);
+            using var desktop = key.OpenSubKey("NonPackaged");
+            if (desktop != null) AddActive(desktop, packaged: false, apps);
         }
         catch (Exception)
         {
-            return false;
         }
-    }
-
-    private static bool Using(RegistryKey key, Func<RegistryKey, bool> body)
-    {
-        using (key) return body(key);
+        return apps;
     }
 
     /// An app whose last use started but hasn't stopped is using the device now.
-    private static bool AnyActive(RegistryKey parent)
+    private static void AddActive(RegistryKey parent, bool packaged, List<string> apps)
     {
         foreach (var name in parent.GetSubKeyNames())
         {
             if (name == "NonPackaged" || (OwnExe.Length > 0 && name.Equals(OwnExe, StringComparison.OrdinalIgnoreCase))) continue;
             using var app = parent.OpenSubKey(name);
             if (app?.GetValue("LastUsedTimeStop") is long stop && stop == 0
-                && app.GetValue("LastUsedTimeStart") is long start && start > 0) return true;
+                && app.GetValue("LastUsedTimeStart") is long start && start > 0)
+                apps.Add(packaged ? PackageName(name) : ExeName(name));
         }
-        return false;
+    }
+
+    private static readonly Dictionary<string, string> exeNames = new();
+
+    /// "C:#Program Files#Zoom#bin#Zoom.exe" → the exe's product name ("Zoom").
+    private static string ExeName(string key)
+    {
+        if (exeNames.TryGetValue(key, out var known)) return known;
+        var path = key.Replace('#', '\\');
+        var name = Path.GetFileNameWithoutExtension(path);
+        try
+        {
+            var info = FileVersionInfo.GetVersionInfo(path);
+            if (!string.IsNullOrWhiteSpace(info.FileDescription)) name = info.FileDescription.Trim();
+            else if (!string.IsNullOrWhiteSpace(info.ProductName)) name = info.ProductName.Trim();
+        }
+        catch (Exception)
+        {
+        }
+        exeNames[key] = name;
+        return name;
+    }
+
+    /// "Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe" → "WindowsSoundRecorder".
+    private static string PackageName(string key)
+    {
+        var family = key.Split('_')[0];
+        return family.Split('.').LastOrDefault(part => part.Length > 0) ?? family;
     }
 }
 

@@ -126,6 +126,8 @@ public sealed class NotchModel
     public bool ShowsNetwork => Settings.ShowNetworkSpeed && Network != null;
     public bool ShowsCrypto => Settings.ShowCrypto && Services.Crypto.Prices.Count > 0;
     public bool ShowsPrivacy => Settings.ShowPrivacyIndicator && !Privacy.IsEmpty;
+    /// The open notch's header names the apps recording from the microphone.
+    public bool ShowsMicApps => Settings.ShowMicApps && Privacy.IsMicOn;
     public bool ShowsLiveActivity => Settings.ShowLiveActivity && Media.Track != null && Media.IsPlaying;
     public bool ShowsCalendar => Settings.ShowCalendar;
 

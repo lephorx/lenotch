@@ -103,7 +103,8 @@ public sealed class ExpandedView : NotchContentView
         var s = model.Settings;
         var accent = model.AccentColor?.ToString() ?? "";
         var key = string.Join("|", model.Pages) + $"|{model.VisiblePage}|{accent}|{s.ShowTimer}|{model.Timer.IsActive}"
-                  + $"|{model.IsTimerPanelVisible}|{s.ShowBatteryIndicator}|{s.ShowBatteryPercentage}|{model.Services.Battery.HasBattery}";
+                  + $"|{model.IsTimerPanelVisible}|{s.ShowBatteryIndicator}|{s.ShowBatteryPercentage}|{model.Services.Battery.HasBattery}"
+                  + $"|{model.ShowsMicApps}|{model.Privacy.MicApps}";
         if (key == headerKey)
         {
             battery?.Refresh();
@@ -123,6 +124,7 @@ public sealed class ExpandedView : NotchContentView
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        if (model.ShowsMicApps) buttons.Children.Add(MicAppsBadge(model.Privacy.MicAppNames));
         // Hidden unless turned on in Settings, but a running timer stays reachable.
         if (s.ShowTimer || model.Timer.IsActive)
             buttons.Children.Add(HeaderButton(Glyphs.Timer, model.IsTimerPanelVisible || model.Timer.IsActive, model.ToggleTimerPanel));
@@ -134,6 +136,28 @@ public sealed class ExpandedView : NotchContentView
             buttons.Children.Add(battery);
         }
         header.Children.Add(buttons);
+    }
+
+    /// Orange pill while the microphone is on: a mic and the first recording app's name.
+    private static FrameworkElement MicAppsBadge(string[] apps)
+    {
+        var label = apps.Length == 0 ? "Microphone" : apps.Length == 1 ? apps[0] : $"{apps[0]} +{apps.Length - 1}";
+        var text = Ui.Text(label, 11, FontWeights.SemiBold, Ui.White(0.85));
+        text.MaxWidth = 120;
+        text.VerticalAlignment = VerticalAlignment.Center;
+        var orange = Color.FromRgb(255, 149, 0);
+        return new Border
+        {
+            Height = 20,
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(7, 0, 8, 0),
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = new SolidColorBrush(Color.FromArgb(51, orange.R, orange.G, orange.B)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(115, orange.R, orange.G, orange.B)),
+            BorderThickness = new Thickness(0.5),
+            Child = Ui.HStack(5, Ui.Icon(Glyphs.Mic, 10, new SolidColorBrush(orange)), text),
+        };
     }
 
     private static FrameworkElement HeaderButton(string glyph, bool isOn, Action action)
