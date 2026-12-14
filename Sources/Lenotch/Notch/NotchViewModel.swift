@@ -56,6 +56,8 @@ final class NotchViewModel {
     var privacy = PrivacyActivity()
     /// The notch gets an orange (mic) and/or green (camera) outline.
     var showsPrivacy: Bool { settings.showPrivacyIndicator && !privacy.isEmpty }
+    /// The open notch's header names the apps recording from the microphone.
+    var showsMicApps: Bool { settings.showMicApps && privacy.isMicOn }
     var selectedPage: NotchPage = .player
     var geometry: NotchGeometry
     /// Set while the user drags the progress bar so the notch does not close mid-scrub.

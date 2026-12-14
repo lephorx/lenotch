@@ -110,6 +110,8 @@ final class AppSettings {
     var cryptoCurrency: String { didSet { save(cryptoCurrency, "cryptoCurrency") } }
     /// Show which app uses the microphone or camera beside the closed notch.
     var showPrivacyIndicator: Bool { didSet { save(showPrivacyIndicator, "showPrivacyIndicator") } }
+    /// The open notch's header lists the apps using the microphone.
+    var showMicApps: Bool { didSet { save(showMicApps, "showMicApps") } }
     /// The mic/camera outline also glows outside the notch.
     var privacyGlow: Bool { didSet { save(privacyGlow, "privacyGlow") } }
     var hideSystemIndicator: Bool { didSet { save(hideSystemIndicator, "hideSystemIndicator") } }
@@ -227,6 +229,7 @@ final class AppSettings {
         hideSystemIndicator = bool("hideSystemIndicator", true)
         showPrivacyIndicator = bool("showPrivacyIndicator", true)
         privacyGlow = bool("privacyGlow", false)
+        showMicApps = bool("showMicApps", true)
         showCrypto = bool("showCrypto", false)
         showNetworkSpeed = bool("showNetworkSpeed", false)
         showTimer = bool("showTimer", false)

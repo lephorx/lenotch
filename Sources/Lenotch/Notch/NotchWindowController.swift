@@ -324,7 +324,7 @@ final class NotchWindowController {
             mediaKeys.handlesVolume = handlesMediaKeys && settings.hideSystemIndicator && settings.showVolumeIndicator
             mediaKeys.handlesBrightness = handlesMediaKeys && settings.hideSystemIndicator && settings.showBrightnessIndicator
             updateMediaKeyTap()
-            privacyMonitor.isEnabled = settings.showPrivacyIndicator
+            privacyMonitor.isEnabled = settings.showPrivacyIndicator || settings.showMicApps
             networkMonitor.isEnabled = settings.showNetworkSpeed
         } onChange: { [weak self] in
             DispatchQueue.main.async { self?.followIndicatorSettings() }

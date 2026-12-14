@@ -105,7 +105,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .aiUsage: ["ai", "usage", "claude", "codex", "cursor", "copilot", "limits", "provider", "tokens"]
         case .volumeBrightness: ["volume", "brightness", "indicator", "hud", "osd", "keys", "accessibility", "sound"]
         case .micCamera: ["microphone", "mic", "camera", "privacy", "recording", "outline", "glow", "orange", "green",
-                          "call", "in use"]
+                          "call", "in use", "which app", "apps"]
         case .network: ["network", "download", "upload", "speed", "internet", "wifi", "transfer"]
         case .crypto: ["crypto", "bitcoin", "ethereum", "price", "coin", "ticker", "btc", "eth", "stocks"]
         case .permissions: ["permission", "privacy", "allow", "access", "security"]

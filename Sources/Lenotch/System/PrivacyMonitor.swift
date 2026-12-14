@@ -93,9 +93,30 @@ final class PrivacyMonitor {
             // a sound plays) don't get macOS's orange dot either; Apple apps like FaceTime do.
             if let id, id.hasPrefix("com.apple."),
                NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) == nil { continue }
-            apps.append(id ?? "")
+            let app = id.map(appBundleID) ?? ""
+            if !apps.contains(app) { apps.append(app) }
         }
         return apps
+    }
+
+    private static var appIDs: [String: String] = [:]
+
+    /// The app a process belongs to: helpers (e.g. `com.google.Chrome.helper`) map to
+    /// their parent app, so each app is listed once. Unknown IDs stay as they are.
+    private static func appBundleID(_ id: String) -> String {
+        if let known = appIDs[id] { return known }
+        var parts = id.split(separator: ".")
+        var result = id
+        while parts.count >= 2 {
+            let candidate = parts.joined(separator: ".")
+            if NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate) != nil {
+                result = candidate
+                break
+            }
+            parts.removeLast()
+        }
+        appIDs[id] = result
+        return result
     }
 
     private static func isDefaultInputRunning() -> Bool {

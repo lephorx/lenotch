@@ -83,6 +83,10 @@ struct ExpandedView: View {
             TabSwitcher(model: model)
             Spacer(minLength: model.geometry.notchSize.width + 16)
             HStack(spacing: 10) {
+                if model.showsMicApps {
+                    MicAppsBadge(apps: model.privacy.micApps)
+                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                }
                 if model.settings.showMirror, model.isCameraAllowed {
                     HeaderButton(symbol: "camera.fill", label: "Mirror", isOn: model.isMirrorVisible,
                                  action: model.toggleMirror)
@@ -105,6 +109,7 @@ struct ExpandedView: View {
         .lineLimit(1)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 30)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.showsMicApps)
     }
 
     private var idleHint: String {
