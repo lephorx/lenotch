@@ -406,6 +406,7 @@ public sealed class NotchWindow : Window
             openedByKeyboard = false;
             model.SetUsageHover(null);
             model.IsTimerPanelVisible = false;
+            model.IsMicListVisible = false;
         }
         Update();
     }

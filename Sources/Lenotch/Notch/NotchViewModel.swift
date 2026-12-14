@@ -43,6 +43,8 @@ final class NotchViewModel {
     let timer = NotchTimer()
     /// The timer presets/controls cover the open notch's page.
     var isTimerPanelVisible = false
+    /// The list of apps using the microphone, dropped down from the header's mic button.
+    var isMicListVisible = false
     /// A timer just ended: the notch folds down with a ringing bell.
     var isTimerFinished = false
     /// Stops the ringing alarm (the done card's X).
@@ -56,7 +58,7 @@ final class NotchViewModel {
     var privacy = PrivacyActivity()
     /// The notch gets an orange (mic) and/or green (camera) outline.
     var showsPrivacy: Bool { settings.showPrivacyIndicator && !privacy.isEmpty }
-    /// The open notch's header names the apps recording from the microphone.
+    /// The open notch's header has a mic button listing the apps recording from it.
     var showsMicApps: Bool { settings.showMicApps && privacy.isMicOn }
     var selectedPage: NotchPage = .player
     var geometry: NotchGeometry
