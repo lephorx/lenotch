@@ -5,8 +5,10 @@ struct NotchView: View {
     let model: NotchViewModel
 
     private var isOpen: Bool { model.state == .open }
-    /// How far the mic/camera outline sits below the notch's edge.
-    private static let outlineDrop: CGFloat = 2.5
+    /// How far the mic/camera outline is moved down. Half its width (less a hair, so it
+    /// overlaps the notch's anti-aliased edge): the line then starts right at the notch's
+    /// bottom edge with no gap, and still shows below the hardware notch.
+    private static let outlineDrop: CGFloat = PrivacyOutline.lineWidth / 2 - 0.5
     /// Open or playing the intro: uses the open notch's shape and background.
     private var isExpanded: Bool {
         isOpen || model.isShowingIntro || model.isShowingAppearancePreview || model.isTimerFinished
@@ -130,12 +132,13 @@ private struct PrivacyOutline: View {
     let glow: Bool
     @State private var bright = false
 
+    static let lineWidth: CGFloat = 3.5
     /// How far past the notch the line and glow may be drawn.
     private static let bleed: CGFloat = 24
 
     var body: some View {
         shape.stroke(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing),
-                     lineWidth: glow ? 5 : 3)
+                     lineWidth: glow ? 5 : Self.lineWidth)
             .blur(radius: glow ? 7 : 0)
             .opacity(bright ? 1 : glow ? 0.45 : 0.6)
             // Fades out over the top 14 pt (no colour along the screen's top edge) and reaches

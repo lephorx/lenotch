@@ -171,6 +171,7 @@ public sealed class NotchSurface : FrameworkElement
 /// gently pulsing; with `Glow` a soft halo around the notch instead.
 public sealed class PrivacyOutline : FrameworkElement
 {
+    private const double LineWidth = 3.5;
     private List<Color> colors = new();
     private bool glow;
     private double pulse;
@@ -205,7 +206,9 @@ public sealed class PrivacyOutline : FrameworkElement
         var opacity = glow ? 0.45 + 0.55 * pulse : 0.6 + 0.4 * pulse;
         // Moved down a little so the line shows just below the notch's edge, and faded
         // out over the top 14 DIP so no colour runs along the screen's top edge.
-        dc.PushTransform(new TranslateTransform(0, 2.5));
+        // Moved by half the line's width (less a hair, over the anti-aliased edge), so the
+        // line starts right at the notch's bottom edge with no gap.
+        dc.PushTransform(new TranslateTransform(0, LineWidth / 2 - 0.5));
         dc.PushOpacityMask(new LinearGradientBrush
         {
             MappingMode = BrushMappingMode.Absolute,
@@ -214,7 +217,7 @@ public sealed class PrivacyOutline : FrameworkElement
             GradientStops = { new GradientStop(Colors.Transparent, 0), new GradientStop(Colors.White, 1) },
         });
         dc.PushOpacity(opacity);
-        dc.DrawGeometry(null, new Pen(brush, glow ? 5 : 3), Shape);
+        dc.DrawGeometry(null, new Pen(brush, glow ? 5 : LineWidth), Shape);
         dc.Pop();
         dc.Pop();
         dc.Pop();
