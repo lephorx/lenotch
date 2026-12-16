@@ -213,6 +213,12 @@ public sealed class AppSettings
     /// Enabled usage sources in display order: built-in provider names or `custom:<uuid>`.
     private List<string> usageSourceKeys = new(AI.AIProviders.AllKeys);
     public List<string> UsageSourceKeys { get => usageSourceKeys; set => Set(ref usageSourceKeys, value); }
+    /// Built-ins added after a release are switched on once for existing installs (1: Antigravity).
+    private int usageSourcesVersion;
+    public int UsageSourcesVersion { get => usageSourcesVersion; set => Set(ref usageSourcesVersion, value); }
+    /// The tab the notch last showed (`NotchPage`), so a restart or update opens on it again.
+    private int lastPage;
+    public int LastPage { get => lastPage; set => Set(ref lastPage, value); }
     /// The GitHub CLI account Copilot is read with, as "host/login"; null is gh's active account.
     private string? copilotAccount;
     public string? CopilotAccount
@@ -286,6 +292,13 @@ public sealed class AppSettings
             settings = new AppSettings();
         }
         settings.loading = false;
+        if (settings.UsageSourcesVersion < 1)
+        {
+            var antigravity = AI.AIProviders.Key(AI.AIProvider.Antigravity);
+            if (!settings.UsageSourceKeys.Contains(antigravity))
+                settings.UsageSourceKeys = new List<string>(settings.UsageSourceKeys) { antigravity };
+            settings.UsageSourcesVersion = 1;
+        }
         settings.ReloadProviderConfigs();
         return settings;
     }
