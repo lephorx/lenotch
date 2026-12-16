@@ -87,7 +87,12 @@ public sealed class NotchModel
     /// Transfer speed while a download or upload runs (nil when quiet).
     public NetworkSpeed? Network { get; set; }
     public PrivacyActivity Privacy { get; set; } = PrivacyActivity.None;
-    public NotchPage SelectedPage { get; set; } = NotchPage.Player;
+    /// Remembered in the settings, so a restart or update opens on the same tab.
+    public NotchPage SelectedPage
+    {
+        get => Enum.IsDefined(typeof(NotchPage), Settings.LastPage) ? (NotchPage)Settings.LastPage : NotchPage.Player;
+        set => Settings.LastPage = (int)value;
+    }
     /// Set while the user drags the progress bar so the notch does not close mid-scrub.
     public bool IsInteracting { get; set; }
     public UsageHover? UsageHover { get; private set; }
