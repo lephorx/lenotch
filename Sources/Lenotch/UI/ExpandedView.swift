@@ -28,6 +28,15 @@ struct ExpandedView: View {
                 .padding(.bottom, 20)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
+                // The mic button's list drops down over the page, under the button.
+                .overlay(alignment: .topTrailing) {
+                    if model.isMicListVisible, model.showsMicApps {
+                        MicAppsList(model: model)
+                            .padding(.trailing, 30)
+                            .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .topTrailing)))
+                    }
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.isMicListVisible && model.showsMicApps)
         }
         // Files dropped on the notch go on the shelf when the file shelf is on.
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -83,6 +92,10 @@ struct ExpandedView: View {
             TabSwitcher(model: model)
             Spacer(minLength: model.geometry.notchSize.width + 16)
             HStack(spacing: 10) {
+                if model.showsMicApps {
+                    MicAppsButton(model: model)
+                        .transition(.opacity.combined(with: .scale(scale: 0.6)))
+                }
                 if model.settings.showMirror, model.isCameraAllowed {
                     HeaderButton(symbol: "camera.fill", label: "Mirror", isOn: model.isMirrorVisible,
                                  action: model.toggleMirror)
@@ -105,6 +118,7 @@ struct ExpandedView: View {
         .lineLimit(1)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 30)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: model.showsMicApps)
     }
 
     private var idleHint: String {

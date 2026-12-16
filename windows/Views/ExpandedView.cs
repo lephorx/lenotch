@@ -18,6 +18,8 @@ public sealed class ExpandedView : NotchContentView
     private NotchContentView? page;
     private string pageKey = "";
     private string headerKey = "";
+    private string micListKey = "";
+    private FrameworkElement? micList;
     private BatteryView? battery;
 
     public ExpandedView(NotchModel model)
@@ -56,6 +58,7 @@ public sealed class ExpandedView : NotchContentView
     public override void Refresh()
     {
         RefreshHeader();
+        RefreshMicList();
         var key = model.IsTimerPanelVisible ? "timer" : PageKey();
         if (key != pageKey)
         {
@@ -103,7 +106,8 @@ public sealed class ExpandedView : NotchContentView
         var s = model.Settings;
         var accent = model.AccentColor?.ToString() ?? "";
         var key = string.Join("|", model.Pages) + $"|{model.VisiblePage}|{accent}|{s.ShowTimer}|{model.Timer.IsActive}"
-                  + $"|{model.IsTimerPanelVisible}|{s.ShowBatteryIndicator}|{s.ShowBatteryPercentage}|{model.Services.Battery.HasBattery}";
+                  + $"|{model.IsTimerPanelVisible}|{s.ShowBatteryIndicator}|{s.ShowBatteryPercentage}|{model.Services.Battery.HasBattery}"
+                  + $"|{model.ShowsMicApps}|{model.IsMicListVisible}";
         if (key == headerKey)
         {
             battery?.Refresh();
@@ -123,6 +127,7 @@ public sealed class ExpandedView : NotchContentView
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        if (model.ShowsMicApps) buttons.Children.Add(MicButton(model.IsMicListVisible, model.ToggleMicList));
         // Hidden unless turned on in Settings, but a running timer stays reachable.
         if (s.ShowTimer || model.Timer.IsActive)
             buttons.Children.Add(HeaderButton(Glyphs.Timer, model.IsTimerPanelVisible || model.Timer.IsActive, model.ToggleTimerPanel));
@@ -134,6 +139,71 @@ public sealed class ExpandedView : NotchContentView
             buttons.Children.Add(battery);
         }
         header.Children.Add(buttons);
+    }
+
+    private static readonly Color Orange = Color.FromRgb(255, 149, 0);
+
+    /// Orange mic in the header while the microphone is on; opens the list of apps.
+    private static FrameworkElement MicButton(bool isOpen, Action action)
+    {
+        var circle = new Border
+        {
+            Width = 22,
+            Height = 22,
+            CornerRadius = new CornerRadius(11),
+            Margin = new Thickness(0, 0, 4, 0),
+            Background = new SolidColorBrush(Color.FromArgb((byte)(isOpen ? 77 : 36), Orange.R, Orange.G, Orange.B)),
+            Child = Ui.Icon(Glyphs.Mic, 11, new SolidColorBrush(Orange)),
+        };
+        return Ui.Button(circle, action);
+    }
+
+    /// The dropdown under the mic button: every app recording from the microphone.
+    private void RefreshMicList()
+    {
+        var visible = model.IsMicListVisible && model.ShowsMicApps;
+        var key = visible ? model.Privacy.MicApps : "-";
+        if (key == micListKey) return;
+        micListKey = key;
+        if (micList != null) Children.Remove(micList);
+        micList = null;
+        if (!visible) return;
+
+        var rows = new StackPanel();
+        rows.Children.Add(new Border
+        {
+            Padding = new Thickness(8, 0, 8, 4),
+            Child = Ui.Text("Using the microphone", 11, FontWeights.SemiBold, Ui.White(0.5)),
+        });
+        var apps = model.Privacy.MicAppNames;
+        foreach (var app in apps.Length > 0 ? apps : new[] { "An app" })
+        {
+            var dot = new System.Windows.Shapes.Ellipse
+            {
+                Width = 6, Height = 6, Fill = new SolidColorBrush(Orange),
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            };
+            var name = Ui.Text(app, 13, FontWeights.Medium, Ui.White(0.9));
+            name.VerticalAlignment = VerticalAlignment.Center;
+            name.Margin = new Thickness(0, 0, 14, 0);
+            rows.Children.Add(new Grid { Height = 28, Margin = new Thickness(8, 0, 8, 0), Children = { name, dot } });
+        }
+        micList = new Border
+        {
+            Width = 220,
+            Padding = new Thickness(8),
+            Margin = new Thickness(0, 0, 30, 0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            CornerRadius = new CornerRadius(16),
+            Background = new SolidColorBrush(Color.FromRgb(26, 26, 26)),
+            BorderBrush = Ui.White(0.1),
+            BorderThickness = new Thickness(0.5),
+            Child = new ScrollViewer { MaxHeight = 140, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, Content = rows },
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 20, ShadowDepth = 4, Direction = 270, Opacity = 0.5 },
+        };
+        SetRow(micList, 1);
+        Children.Add(micList);
     }
 
     private static FrameworkElement HeaderButton(string glyph, bool isOn, Action action)

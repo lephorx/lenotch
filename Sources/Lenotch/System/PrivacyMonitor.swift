@@ -83,19 +83,66 @@ final class PrivacyMonitor {
         var apps: [String] = []
         for process in processes where uint32(process, kAudioProcessPropertyIsRunningInput) == 1 {
             // Lenotch's own audio tap (the visualizer) doesn't count.
-            if let pid = uint32(process, kAudioProcessPropertyPID), pid_t(pid) == ownPID { continue }
+            let pid = uint32(process, kAudioProcessPropertyPID).map { pid_t($0) }
+            if pid == ownPID { continue }
             var bundleAddress = Self.address(kAudioProcessPropertyBundleID)
             var bundleID: Unmanaged<CFString>?
             var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            let id = AudioObjectGetPropertyData(process, &bundleAddress, 0, nil, &bundleSize, &bundleID) == noErr
+            var id = AudioObjectGetPropertyData(process, &bundleAddress, 0, nil, &bundleSize, &bundleID) == noErr
                 ? bundleID?.takeRetainedValue() as String? : nil
+            let path = pid.flatMap(executablePath)
+            // Processes without a bundle ID: take the app around the executable, if any.
+            if id?.isEmpty ?? true, let path { id = enclosingAppID(path) }
             // Apple's background services (e.g. CoreSpeech listening for "Hey Siri" whenever
-            // a sound plays) don't get macOS's orange dot either; Apple apps like FaceTime do.
-            if let id, id.hasPrefix("com.apple."),
-               NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) == nil { continue }
-            apps.append(id ?? "")
+            // a sound plays, historicalaudiod) don't get macOS's orange dot either; Apple
+            // apps like FaceTime do.
+            if let id, !id.isEmpty {
+                if id.hasPrefix("com.apple."),
+                   NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) == nil { continue }
+            } else if path.map(isSystemPath) ?? true {
+                continue
+            }
+            // Command-line tools without a bundle are listed by their executable's path.
+            let app = id.flatMap { $0.isEmpty ? nil : appBundleID($0) } ?? path ?? ""
+            if !apps.contains(app) { apps.append(app) }
         }
         return apps
+    }
+
+    private static func executablePath(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private static func isSystemPath(_ path: String) -> Bool {
+        ["/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"].contains { path.hasPrefix($0) }
+    }
+
+    /// The bundle ID of the outermost `.app` containing `path` (e.g. a helper inside an app).
+    private static func enclosingAppID(_ path: String) -> String? {
+        guard let range = path.range(of: ".app/") else { return nil }
+        return Bundle(path: String(path[..<range.lowerBound]) + ".app")?.bundleIdentifier
+    }
+
+    private static var appIDs: [String: String] = [:]
+
+    /// The app a process belongs to: helpers (e.g. `com.google.Chrome.helper`) map to
+    /// their parent app, so each app is listed once. Unknown IDs stay as they are.
+    private static func appBundleID(_ id: String) -> String {
+        if let known = appIDs[id] { return known }
+        var parts = id.split(separator: ".")
+        var result = id
+        while parts.count >= 2 {
+            let candidate = parts.joined(separator: ".")
+            if NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate) != nil {
+                result = candidate
+                break
+            }
+            parts.removeLast()
+        }
+        appIDs[id] = result
+        return result
     }
 
     private static func isDefaultInputRunning() -> Bool {

@@ -1,6 +1,8 @@
 import SwiftUI
 
 /// Album art, falling back to the player's app icon, then a placeholder.
+/// Always exactly the size it's given: covers that aren't square (Spotify now sends
+/// some wide ones) are centre-cropped instead of spilling out of the frame.
 struct ArtworkView: View {
     let artwork: NSImage?
     let fallback: NSImage?
@@ -9,7 +11,10 @@ struct ArtworkView: View {
     var body: some View {
         ZStack {
             if let artwork {
-                Image(nsImage: artwork).resizable().aspectRatio(contentMode: .fill)
+                Color.clear.overlay {
+                    Image(nsImage: artwork).resizable().aspectRatio(contentMode: .fill)
+                }
+                .clipped()
             } else if let fallback {
                 Image(nsImage: fallback).resizable().aspectRatio(contentMode: .fit).padding(4)
             } else {
