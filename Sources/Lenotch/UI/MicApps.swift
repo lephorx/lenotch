@@ -79,7 +79,7 @@ private struct MicAppRow: View {
     var body: some View {
         let app = MicApp.resolve(bundleID)
         Button {
-            if let app { NSWorkspace.shared.openApplication(at: app.url, configuration: .init()) }
+            if let url = app?.url { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
         } label: {
             HStack(spacing: 8) {
                 Group {
@@ -92,7 +92,7 @@ private struct MicAppRow: View {
                     }
                 }
                 .frame(width: 22, height: 22)
-                // Apps that aren't installed normally (e.g. command-line tools) show their identifier.
+                // Apps that can't be found show their identifier.
                 Text(app?.name ?? bundleID)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
@@ -104,20 +104,21 @@ private struct MicAppRow: View {
             .padding(.horizontal, 8)
             .frame(height: 30)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(.white.opacity(isHovered && app != nil ? 0.1 : 0)))
+                .fill(.white.opacity(isHovered && app?.url != nil ? 0.1 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(app == nil)
+        .disabled(app?.url == nil)
         .onHover { isHovered = $0 }
     }
 }
 
-/// An installed app found by bundle identifier, with its name and a small icon.
+/// An installed app found by bundle identifier (or a command-line tool by its path),
+/// with its name and a small icon. Only apps have a `url` to open.
 struct MicApp: Identifiable {
     let id: String
     let name: String
-    let url: URL
+    let url: URL?
     let icon: NSImage
 
     private static var cache: [String: MicApp?] = [:]
@@ -126,7 +127,12 @@ struct MicApp: Identifiable {
         guard !bundleID.isEmpty else { return nil }
         if let cached = cache[bundleID] { return cached }
         var app: MicApp?
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+        if bundleID.hasPrefix("/") {
+            app = MicApp(id: bundleID,
+                         name: (bundleID as NSString).lastPathComponent,
+                         url: nil,
+                         icon: ImageDownsampling.icon(forFile: bundleID, points: 22))
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             let name = FileManager.default.displayName(atPath: url.path)
             app = MicApp(id: bundleID,
                          name: name.hasSuffix(".app") ? String(name.dropLast(4)) : name,
