@@ -588,6 +588,11 @@ final class NotchWindowController {
                     if let window = NSApp.windows.first(where: { $0.title.contains(title) }) {
                         self.debugSnapshot(window, to: dir + "/snap-window.png")
                     }
+                case "automation" where parts.count >= 2:
+                    // "automation com.spotify.client [ask]": logs macOS's answer (OSStatus).
+                    let id = parts[1]
+                    NSLog("automation \(id) checking (ask: \(parts.count > 2))")
+                    AutomationAccess.shared.check(id, ask: parts.count > 2) { NSLog("automation \(id) -> \($0)") }
                 case "intro": self.playIntro()
                 case "peek": self.peek()
                 case "settings":
