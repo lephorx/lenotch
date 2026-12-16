@@ -60,7 +60,10 @@ final class NotchViewModel {
     var showsPrivacy: Bool { settings.showPrivacyIndicator && !privacy.isEmpty }
     /// The open notch's header has a mic button listing the apps recording from it.
     var showsMicApps: Bool { settings.showMicApps && privacy.isMicOn }
-    var selectedPage: NotchPage = .player
+    /// Remembered across launches, so an update or restart opens on the same tab.
+    var selectedPage: NotchPage = NotchPage(rawValue: UserDefaults.standard.integer(forKey: "selectedPage")) ?? .player {
+        didSet { UserDefaults.standard.set(selectedPage.rawValue, forKey: "selectedPage") }
+    }
     var geometry: NotchGeometry
     /// Set while the user drags the progress bar so the notch does not close mid-scrub.
     var isInteracting = false
