@@ -290,6 +290,12 @@ final class AppSettings {
             // Observers don't run in init: save the list, or the next launch loses the addition.
             defaults.set(sourceKeys, forKey: "aiProviders")
         }
+        // Version 4 added Antigravity (hidden in the notch unless it's installed).
+        if defaults.integer(forKey: "usageSourcesVersion") < 4 {
+            if !sourceKeys.contains(AIProvider.antigravity.rawValue) { sourceKeys.append(AIProvider.antigravity.rawValue) }
+            defaults.set(4, forKey: "usageSourcesVersion")
+            defaults.set(sourceKeys, forKey: "aiProviders")
+        }
         usageSourceKeys = sourceKeys
         customProviders = defaults.data(forKey: "customProviders")
             .flatMap { try? JSONDecoder().decode([CustomAIProvider].self, from: $0) } ?? []

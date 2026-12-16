@@ -4,7 +4,7 @@ import SwiftUI
 /// Built-in coding assistants whose usage limits the notch can show. Each is read
 /// with the sign-in its own tool already keeps on this Mac; Lenotch never asks for a login.
 enum AIProvider: String, Codable, CaseIterable, Identifiable {
-    case claude, codex, cursor, copilot, grok, kimi, opencode, amp, deepseek
+    case claude, codex, cursor, copilot, grok, kimi, opencode, amp, deepseek, antigravity
 
     var id: String { rawValue }
 
@@ -19,6 +19,7 @@ enum AIProvider: String, Codable, CaseIterable, Identifiable {
         case .opencode: "OpenCode"
         case .amp: "Amp"
         case .deepseek: "DeepSeek"
+        case .antigravity: "Antigravity"
         }
     }
 
@@ -34,6 +35,7 @@ enum AIProvider: String, Codable, CaseIterable, Identifiable {
         case .opencode: "~/.local/share/opencode/auth.json"
         case .amp: "~/.local/share/amp/secrets.json"
         case .deepseek: "Sign in or API key (add it here), or DEEPSEEK_API_KEY"
+        case .antigravity: "The Antigravity app, while it's open"
         }
     }
 
@@ -48,6 +50,7 @@ enum AIProvider: String, Codable, CaseIterable, Identifiable {
         case .opencode: .outline(GlyphOutline.opencode)
         case .amp: .image("glyph-amp")
         case .deepseek: .image("glyph-deepseek")
+        case .antigravity: .image("glyph-antigravity")
         }
     }
 }
