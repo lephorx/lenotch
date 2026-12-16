@@ -30,20 +30,37 @@ final class AutomationAccess {
         if !ask {
             guard lock.withLock({ checking.insert(bundleID).inserted }) else { return }
         }
-        DispatchQueue.global(qos: .utility).async { [self] in
-            // `aeDesc` is only valid while `target` is alive.
-            let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
-            let status = target.aeDesc.map {
-                AEDeterminePermissionToAutomateTarget($0, typeWildCard, typeWildCard, ask)
-            } ?? OSStatus(procNotFound)
-            lock.withLock {
+        var answered = false
+        let finish: (OSStatus) -> Void = { [self] status in
+            let first = lock.withLock {
+                defer { answered = true }
+                guard !answered else { return false }
                 latest[bundleID] = status
                 if !ask { checking.remove(bundleID) }
+                return true
             }
+            guard first else { return }
             DispatchQueue.main.async { [self] in
                 results[bundleID] = status
                 completion?(status)
             }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            // `aeDesc` is only valid while `target` is alive.
+            let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+            finish(target.aeDesc.map {
+                AEDeterminePermissionToAutomateTarget($0, typeWildCard, typeWildCard, ask)
+            } ?? OSStatus(procNotFound))
+        }
+        // When asking, macOS's check sometimes never returns (seen with Spotify) and no prompt
+        // shows. A harmless Apple Event goes through the normal path, which does prompt.
+        guard ask else { return }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2) {
+            guard !self.lock.withLock({ answered }) else { return }
+            var error: NSDictionary?
+            NSAppleScript(source: "tell application id \"\(bundleID)\" to get name")?.executeAndReturnError(&error)
+            let code = (error?[NSAppleScript.errorNumber] as? Int).map { OSStatus($0) } ?? noErr
+            finish(code)
         }
     }
 }
