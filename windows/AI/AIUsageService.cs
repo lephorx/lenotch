@@ -99,6 +99,7 @@ public sealed class AIUsageService
                 AIProvider.Opencode => await OpenCodeUsage.Fetch(),
                 AIProvider.Amp => await AmpUsage.Fetch(),
                 AIProvider.DeepSeek => await DeepSeekUsage.Fetch(),
+                AIProvider.Antigravity => await AntigravityUsage.Fetch(),
                 _ => new ProviderUsage.NotSetUp(),
             };
         }
@@ -791,6 +792,140 @@ public static class DeepSeekUsage
         >= 1e3 => (value / 1e3).ToString("0.0", CultureInfo.InvariantCulture) + "K",
         _ => ((long)value).ToString(CultureInfo.InvariantCulture),
     };
+}
+
+// MARK: - Antigravity
+
+/// Google Antigravity's local language server (started by the app) reports each model's
+/// remaining quota. Its port and CSRF token come from the running process, so Antigravity
+/// has to be open; while it's closed the last reading stays.
+internal static class AntigravityUsage
+{
+    private static ProviderUsage? lastReading;
+
+    /// Accepts the language server's self-signed certificate, and only on 127.0.0.1.
+    private static readonly HttpClient Local = new(new HttpClientHandler
+    {
+        ServerCertificateCustomValidationCallback = (request, _, _, _) => request.RequestUri?.Host == "127.0.0.1",
+    }) { Timeout = TimeSpan.FromSeconds(5) };
+
+    public static async Task<ProviderUsage> Fetch()
+    {
+        var servers = await RunningServers();
+        if (servers.Count == 0)
+        {
+            if (lastReading != null) return lastReading;
+            if (!IsInstalled) throw UsageException.NotSetUp;
+            throw UsageException.Problem("Open Antigravity to read its usage");
+        }
+        var ports = await ListeningPorts();
+        foreach (var (pid, token) in servers)
+        {
+            if (!ports.TryGetValue(pid, out var list)) continue;
+            foreach (var port in list)
+            {
+                if (await UserStatus(port, token) is not { } root) continue;
+                var reading = Usage(root);
+                lastReading = reading;
+                return reading;
+            }
+        }
+        throw UsageException.Problem("Couldn't reach Antigravity");
+    }
+
+    private static bool IsInstalled =>
+        Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity"))
+        || Directory.Exists(UsageHttp.HomePath(".gemini", "antigravity"));
+
+    /// Antigravity's language servers: their PIDs and the CSRF token from their command lines.
+    private static async Task<List<(int Pid, string Token)>> RunningServers()
+    {
+        var output = await UsageHttp.Run("powershell.exe",
+            "-NoProfile -NonInteractive -Command \"Get-CimInstance Win32_Process -Filter \\\"Name LIKE 'language_server%'\\\" | "
+            + "ForEach-Object { [string]$_.ProcessId + ' ' + $_.CommandLine }\"");
+        var servers = new List<(int, string)>();
+        foreach (var line in (output ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var space = line.IndexOf(' ');
+            if (space < 0 || !int.TryParse(line[..space], out var pid)
+                || !line.Contains("antigravity", StringComparison.OrdinalIgnoreCase)) continue;
+            // Go flags: -csrf_token=X, --csrf_token=X or either with the value as the next argument.
+            var match = Regex.Match(line, @"(?:^|\s)--?csrf_token(?:=|\s+)""?([^\s""]+)");
+            if (match.Success) servers.Add((pid, match.Groups[1].Value));
+        }
+        return servers;
+    }
+
+    /// Listening TCP ports by process, from netstat.
+    private static async Task<Dictionary<int, List<int>>> ListeningPorts()
+    {
+        var ports = new Dictionary<int, List<int>>();
+        var output = await UsageHttp.Run("netstat.exe", "-ano -p tcp") ?? "";
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 5 || !fields[0].Equals("TCP", StringComparison.OrdinalIgnoreCase)
+                || !fields[3].Equals("LISTENING", StringComparison.OrdinalIgnoreCase)
+                || !int.TryParse(fields[4], out var pid)) continue;
+            var colon = fields[1].LastIndexOf(':');
+            if (colon < 0 || !int.TryParse(fields[1][(colon + 1)..], out var port)) continue;
+            if (!ports.TryGetValue(pid, out var list)) ports[pid] = list = new List<int>();
+            if (!list.Contains(port)) list.Add(port);
+        }
+        return ports;
+    }
+
+    /// The server speaks Connect over HTTPS with a self-signed certificate (plain HTTP on some ports).
+    private static async Task<JsonElement?> UserStatus(int port, string token)
+    {
+        foreach (var scheme in new[] { "https", "http" })
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    $"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus");
+                request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
+                request.Headers.TryAddWithoutValidation("X-Codeium-Csrf-Token", token);
+                request.Content = new StringContent(
+                    "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"locale\":\"en\"}}",
+                    Encoding.UTF8, "application/json");
+                using var response = await Local.SendAsync(request);
+                if (!response.IsSuccessStatusCode) continue;
+                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                if (document.RootElement.Get("userStatus") is null) continue;
+                return document.RootElement.Clone();
+            }
+            catch (Exception) { }
+        }
+        return null;
+    }
+
+    private static ProviderUsage Usage(JsonElement root)
+    {
+        var status = root.Get("userStatus")!.Value;
+        var plan = status.At("planStatus.planInfo.planName").AsString() ?? status.At("userTier.name").AsString();
+        // One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
+        // most used level counts.
+        var rows = new Dictionary<string, (double Used, DateTime? ResetsAt)>();
+        if (status.At("cascadeModelConfigData.clientModelConfigs") is { ValueKind: JsonValueKind.Array } models)
+            foreach (var model in models.EnumerateArray())
+            {
+                if (model.Get("quotaInfo") is not { } quota) continue;
+                // Protobuf JSON leaves out zero values: no fraction means nothing is left.
+                var remaining = Math.Clamp(quota.Get("remainingFraction").AsNumber() ?? 0, 0, 1);
+                var label = model.Get("label").AsString() ?? "Model";
+                var open = label.IndexOf('(');
+                if (open > 0) label = label[..open].Trim();
+                if (rows.TryGetValue(label, out var row) && row.Used >= 1 - remaining) continue;
+                rows[label] = (1 - remaining, quota.Get("resetTime").AsDate());
+            }
+        if (rows.Count == 0) throw UsageException.Problem("No model quotas reported");
+        var windows = rows
+            .OrderByDescending(row => row.Value.Used).ThenBy(row => row.Key, StringComparer.Ordinal)
+            .Select(row => new UsageWindow(row.Key, row.Key, row.Value.Used, row.Value.ResetsAt))
+            .ToList();
+        return new ProviderUsage.Ok(plan, windows);
+    }
 }
 
 // MARK: - Custom

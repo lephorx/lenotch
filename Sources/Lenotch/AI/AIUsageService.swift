@@ -73,6 +73,7 @@ final class AIUsageService {
             case .opencode: return try await OpenCodeUsage.fetch()
             case .amp: return try await AmpUsage.fetch()
             case .deepseek: return try await DeepSeekUsage.fetch()
+            case .antigravity: return try await AntigravityUsage.fetch()
             case nil: return .notSetUp
             }
         } catch UsageError.notSetUp {
@@ -117,19 +118,21 @@ enum UsageHTTP {
     /// Runs a command-line tool and returns its standard output.
     static func run(_ path: String, _ arguments: [String]) async -> String? {
         await withCheckedContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = arguments
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { process in
+            DispatchQueue.global(qos: .utility).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: path)
+                process.arguments = arguments
+                let output = Pipe()
+                process.standardOutput = output
+                process.standardError = FileHandle.nullDevice
+                do { try process.run() } catch { return continuation.resume(returning: nil) }
+                // Read while it runs: a full pipe would block a tool with a lot to say (e.g. ps).
                 let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
                 continuation.resume(returning: process.terminationStatus == 0
                     ? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                     : nil)
             }
-            do { try process.run() } catch { continuation.resume(returning: nil) }
         }
     }
 
@@ -730,6 +733,138 @@ enum DeepSeekUsage {
         case 1e6...: String(format: "%.1fM", value / 1e6)
         case 1e3...: String(format: "%.1fK", value / 1e3)
         default: String(Int(value))
+        }
+    }
+}
+
+// MARK: - Antigravity
+
+/// Google Antigravity has no usage endpoint of its own to call with a stored sign-in; its
+/// local language server (started by the app) reports each model's remaining quota. The
+/// server's port and CSRF token come from the running process, so Antigravity has to be
+/// open; while it's closed the last reading stays.
+enum AntigravityUsage {
+    private static var lastReading: ProviderUsage?
+
+    static func fetch() async throws -> ProviderUsage {
+        let servers = await runningServers()
+        guard !servers.isEmpty else {
+            if let lastReading { return lastReading }
+            guard isInstalled else { throw UsageError.notSetUp }
+            throw UsageError.problem("Open Antigravity to read its usage")
+        }
+        for server in servers {
+            for port in await listeningPorts(server.pid) {
+                guard let root = await userStatus(port: port, token: server.token) else { continue }
+                let reading = try usage(from: root)
+                lastReading = reading
+                return reading
+            }
+        }
+        throw UsageError.problem("Couldn't reach Antigravity")
+    }
+
+    private static var isInstalled: Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent("Applications/Antigravity.app").path)
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity").path)
+    }
+
+    /// Antigravity's language servers: their PIDs and the CSRF token from their arguments.
+    private static func runningServers() async -> [(pid: String, token: String)] {
+        guard let list = await UsageHTTP.run("/bin/ps", ["-axww", "-o", "pid=,command="]) else { return [] }
+        return list.split(separator: "\n").compactMap { line in
+            let text = line.trimmingCharacters(in: .whitespaces)
+            let lower = text.lowercased()
+            guard lower.contains("language_server"), lower.contains("antigravity"),
+                  let space = text.firstIndex(of: " ") else { return nil }
+            let arguments = text[space...].split(separator: " ").map(String.init)
+            var token: String?
+            // Go flags: -csrf_token=X, --csrf_token=X or either with the value as the next argument.
+            for (index, argument) in arguments.enumerated() {
+                let flag = argument.hasPrefix("--") ? argument.dropFirst(2) : argument.dropFirst()
+                if flag.hasPrefix("csrf_token=") {
+                    token = String(flag.dropFirst("csrf_token=".count))
+                } else if argument.hasPrefix("-"), flag == "csrf_token", arguments.indices.contains(index + 1) {
+                    token = arguments[index + 1]
+                }
+            }
+            guard let token, !token.isEmpty else { return nil }
+            return (String(text[..<space]), token)
+        }
+    }
+
+    private static func listeningPorts(_ pid: String) async -> [Int] {
+        guard let output = await UsageHTTP.run("/usr/sbin/lsof", ["-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        else { return [] }
+        var ports: [Int] = []
+        for line in output.split(separator: "\n") where line.hasPrefix("n") {
+            if let port = line.split(separator: ":").last.flatMap({ Int($0) }), !ports.contains(port) { ports.append(port) }
+        }
+        return ports
+    }
+
+    /// The server speaks Connect over HTTPS with a self-signed certificate (plain HTTP on some ports).
+    private static func userStatus(port: Int, token: String) async -> [String: Any]? {
+        for scheme in ["https", "http"] {
+            guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus")
+            else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 5)
+            request.httpMethod = "POST"
+            request.httpBody = Data(#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#.utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+            request.setValue(token, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+            let session = URLSession(configuration: .ephemeral, delegate: LocalhostTrust(), delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            guard let (data, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let root = JSONValue.object(data), root["userStatus"] != nil else { continue }
+            return root
+        }
+        return nil
+    }
+
+    private static func usage(from root: [String: Any]) throws -> ProviderUsage {
+        let status = root["userStatus"] as? [String: Any] ?? [:]
+        let plan = (JSONValue.value(at: "planStatus.planInfo.planName", in: status)
+            ?? JSONValue.value(at: "userTier.name", in: status)) as? String
+        let models = JSONValue.value(at: "cascadeModelConfigData.clientModelConfigs", in: status) as? [[String: Any]] ?? []
+        // One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
+        // most used level counts.
+        var rows: [String: (used: Double, resetsAt: Date?)] = [:]
+        for model in models {
+            guard let quota = model["quotaInfo"] as? [String: Any] else { continue }
+            // Protobuf JSON leaves out zero values: no fraction means nothing is left.
+            let remaining = min(max(JSONValue.number(quota["remainingFraction"]) ?? 0, 0), 1)
+            let label = shortLabel(model["label"] as? String ?? "Model")
+            if let row = rows[label], row.used >= 1 - remaining { continue }
+            rows[label] = (1 - remaining, JSONValue.date(quota["resetTime"]))
+        }
+        guard !rows.isEmpty else { throw UsageError.problem("No model quotas reported") }
+        let windows = rows
+            .sorted { $0.value.used != $1.value.used ? $0.value.used > $1.value.used : $0.key < $1.key }
+            .map { UsageWindow(id: $0.key, label: $0.key, used: $0.value.used, resetsAt: $0.value.resetsAt) }
+        return .ok(plan: plan, windows: windows)
+    }
+
+    /// "Gemini 3 Pro (High)" → "Gemini 3 Pro".
+    private static func shortLabel(_ label: String) -> String {
+        guard let open = label.firstIndex(of: "(") else { return label }
+        return label[..<open].trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Accepts the language server's self-signed certificate, and only on 127.0.0.1.
+    private final class LocalhostTrust: NSObject, URLSessionDelegate {
+        func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+               challenge.protectionSpace.host == "127.0.0.1", let trust = challenge.protectionSpace.serverTrust {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.performDefaultHandling, nil)
+            }
         }
     }
 }
