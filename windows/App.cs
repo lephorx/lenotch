@@ -211,7 +211,7 @@ public sealed class App : Application
             NotifyAll();
         };
         services.Network.IsEnabled = settings.ShowNetworkSpeed;
-        services.Privacy.IsEnabled = settings.ShowPrivacyIndicator;
+        services.Privacy.IsEnabled = settings.ShowPrivacyIndicator || settings.ShowMicApps;
 
         settings.Changed += name =>
         {
@@ -229,8 +229,8 @@ public sealed class App : Application
                 case nameof(AppSettings.ShowNetworkSpeed):
                     services.Network.IsEnabled = settings.ShowNetworkSpeed;
                     break;
-                case nameof(AppSettings.ShowPrivacyIndicator):
-                    services.Privacy.IsEnabled = settings.ShowPrivacyIndicator;
+                case nameof(AppSettings.ShowPrivacyIndicator) or nameof(AppSettings.ShowMicApps):
+                    services.Privacy.IsEnabled = settings.ShowPrivacyIndicator || settings.ShowMicApps;
                     break;
                 case nameof(AppSettings.RealAudioVisualizer):
                     services.Visualizer.IsRunning = settings.RealAudioVisualizer && media.IsPlaying;

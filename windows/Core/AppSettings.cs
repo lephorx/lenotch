@@ -192,6 +192,9 @@ public sealed class AppSettings
     // MARK: Beside the notch
     private bool showPrivacyIndicator = true;
     public bool ShowPrivacyIndicator { get => showPrivacyIndicator; set => Set(ref showPrivacyIndicator, value); }
+    private bool showMicApps;
+    /// A mic button in the open notch's header lists the apps recording from the microphone.
+    public bool ShowMicApps { get => showMicApps; set => Set(ref showMicApps, value); }
     private bool privacyGlow;
     public bool PrivacyGlow { get => privacyGlow; set => Set(ref privacyGlow, value); }
     private bool showNetworkSpeed;

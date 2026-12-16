@@ -324,7 +324,7 @@ final class NotchWindowController {
             mediaKeys.handlesVolume = handlesMediaKeys && settings.hideSystemIndicator && settings.showVolumeIndicator
             mediaKeys.handlesBrightness = handlesMediaKeys && settings.hideSystemIndicator && settings.showBrightnessIndicator
             updateMediaKeyTap()
-            privacyMonitor.isEnabled = settings.showPrivacyIndicator
+            privacyMonitor.isEnabled = settings.showPrivacyIndicator || settings.showMicApps
             networkMonitor.isEnabled = settings.showNetworkSpeed
         } onChange: { [weak self] in
             DispatchQueue.main.async { self?.followIndicatorSettings() }
@@ -501,6 +501,7 @@ final class NotchWindowController {
             openedByKeyboard = false
             model.setUsageHover(nil)
             model.isTimerPanelVisible = false
+            model.isMicListVisible = false
         }
         if state == .closed, model.isMirrorVisible {
             // The camera closes together with the notch.
@@ -561,12 +562,15 @@ final class NotchWindowController {
                 case "privacy" where parts.count >= 2:
                     // Fakes mic/camera use: privacy mic|cam|both|off [bundleID]
                     let kind = parts[1]
-                    self.model.privacy = PrivacyActivity(micApps: parts.count > 2 ? [parts[2]] : [],
+                    // Several apps: comma-separated bundle IDs.
+                    self.model.privacy = PrivacyActivity(micApps: parts.count > 2 ? parts[2].split(separator: ",").map(String.init) : [],
                                                          isMicOn: kind == "mic" || kind == "both",
                                                          isCameraOn: kind == "cam" || kind == "both")
                 case "timer" where parts.count == 2:
                     // Starts a timer of N seconds.
                     if let seconds = Double(parts[1]) { self.model.timer.start(seconds, silent: self.model.settings.timerSilent) }
+                case "miclist":
+                    self.model.isMicListVisible.toggle()
                 case "timerpanel":
                     self.model.isTimerPanelVisible.toggle()
                 case "mediakey" where parts.count == 2:
@@ -584,6 +588,11 @@ final class NotchWindowController {
                     if let window = NSApp.windows.first(where: { $0.title.contains(title) }) {
                         self.debugSnapshot(window, to: dir + "/snap-window.png")
                     }
+                case "automation" where parts.count >= 2:
+                    // "automation com.spotify.client [ask]": logs macOS's answer (OSStatus).
+                    let id = parts[1]
+                    NSLog("automation \(id) checking (ask: \(parts.count > 2))")
+                    AutomationAccess.shared.check(id, ask: parts.count > 2) { NSLog("automation \(id) -> \($0)") }
                 case "intro": self.playIntro()
                 case "peek": self.peek()
                 case "settings":

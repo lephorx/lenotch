@@ -101,6 +101,36 @@ jobs:
             build/appcast.xml
           body_path: build/release-notes.md
 
+  # Points the Homebrew cask (lephorx/homebrew-tap) at the new release. Pushes with a
+  # write deploy key of the tap, stored here as HOMEBREW_TAP_DEPLOY_KEY.
+  homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: dmg
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: Lenotch
+          path: build
+
+      - name: Bump the cask
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA256="$(cut -d ' ' -f 1 build/Lenotch.dmg.sha256)"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/tap_key"
+          chmod 600 "$RUNNER_TEMP/tap_key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap_key -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:lephorx/homebrew-tap.git tap
+          cd tap
+          sed -i -E "s/^  version \".*\"/  version \"$VERSION\"/; s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" Casks/lenotch.rb
+          git diff
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Lenotch $VERSION" || exit 0
+          git push
+
   windows:
     runs-on: windows-latest
     steps:
