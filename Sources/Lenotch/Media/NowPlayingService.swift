@@ -67,9 +67,20 @@ final class NowPlayingService {
         if isRunning { startProvider() }
     }
 
+    /// Notches currently open (showing the position).
+    @ObservationIgnored private var liveViewers = Set<ObjectIdentifier>()
+
+    /// An open notch shows the live position; closed ones only need changes.
+    func setLiveUpdates(_ live: Bool, for viewer: AnyObject) {
+        let id = ObjectIdentifier(viewer)
+        if live { liveViewers.insert(id) } else { liveViewers.remove(id) }
+        provider?.setLiveUpdates(!liveViewers.isEmpty)
+    }
+
     private func startProvider() {
         let provider = Self.makeProvider(for: source)
         provider.onUpdate = { [weak self] in self?.apply($0) }
+        provider.setLiveUpdates(!liveViewers.isEmpty)
         provider.start()
         self.provider = provider
     }

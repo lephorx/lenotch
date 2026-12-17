@@ -23,22 +23,106 @@ final class PrivacyMonitor {
         }
     }
 
-    private var timer: Timer?
     private var current = PrivacyActivity()
+    /// Core Audio and CoreMediaIO report changes through property listeners, so nothing is
+    /// polled: a change to any watched object schedules one re-read on the main thread.
+    private var audioListeners: [(AudioObjectID, AudioObjectPropertyAddress)] = []
+    private var cameraListeners: [(CMIOObjectID, CMIOObjectPropertyAddress)] = []
+    private var isTickScheduled = false
+    /// A slow re-read in case a listener is missed (e.g. a device added while asleep).
+    private var safetyTimer: Timer?
+    private lazy var audioBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.changed() }
+    private lazy var cameraBlock: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in self?.changed() }
 
-    /// Polled once a second; there's no single notification for "any app started recording".
     private func start() {
+        rewatch()
         tick()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.changed() }
+        timer.tolerance = 10
+        RunLoop.main.add(timer, forMode: .common)
+        safetyTimer = timer
     }
 
     private func stop() {
-        timer?.invalidate()
-        timer = nil
+        safetyTimer?.invalidate()
+        safetyTimer = nil
+        unwatch()
         if !current.isEmpty {
             current = PrivacyActivity()
             onChange?(current)
         }
+    }
+
+    private func changed() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, isEnabled, !isTickScheduled else { return }
+            isTickScheduled = true
+            // Coalesces bursts (several processes starting at once) into one read.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self else { return }
+                isTickScheduled = false
+                guard isEnabled else { return }
+                rewatch()
+                tick()
+            }
+        }
+    }
+
+    /// Listens to the process list (or default input) and every audio process and camera, so
+    /// newly started processes and devices are watched too.
+    private func rewatch() {
+        unwatch()
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        if #available(macOS 14.2, *) {
+            watchAudio(system, kAudioHardwarePropertyProcessObjectList)
+            for process in Self.audioObjects(system, kAudioHardwarePropertyProcessObjectList) {
+                watchAudio(process, kAudioProcessPropertyIsRunningInput)
+            }
+        } else {
+            watchAudio(system, kAudioHardwarePropertyDefaultInputDevice)
+            if let device = Self.defaultInputDevice() { watchAudio(device, kAudioDevicePropertyDeviceIsRunningSomewhere) }
+        }
+        let cameras = CMIOObjectID(kCMIOObjectSystemObject)
+        watchCamera(cameras, CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices))
+        for device in Self.cameraDevices() {
+            watchCamera(device, CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere))
+        }
+    }
+
+    private func watchAudio(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) {
+        var address = Self.address(selector)
+        if AudioObjectAddPropertyListenerBlock(object, &address, nil, audioBlock) == noErr {
+            audioListeners.append((object, address))
+        }
+    }
+
+    private func watchCamera(_ object: CMIOObjectID, _ selector: CMIOObjectPropertySelector) {
+        var address = Self.cmioAddress(selector)
+        if CMIOObjectAddPropertyListenerBlock(object, &address, nil, cameraBlock) == noErr {
+            cameraListeners.append((object, address))
+        }
+    }
+
+    private func unwatch() {
+        for (object, address) in audioListeners {
+            var address = address
+            AudioObjectRemovePropertyListenerBlock(object, &address, nil, audioBlock)
+        }
+        for (object, address) in cameraListeners {
+            var address = address
+            CMIOObjectRemovePropertyListenerBlock(object, &address, nil, cameraBlock)
+        }
+        audioListeners = []
+        cameraListeners = []
+    }
+
+    private static func audioObjects(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> [AudioObjectID] {
+        var address = address(selector)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var objects = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &objects) == noErr else { return [] }
+        return objects
     }
 
     private func tick() {
@@ -72,12 +156,7 @@ final class PrivacyMonitor {
 
     @available(macOS 14.2, *)
     private static func appsRecording() -> [String] {
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var address = address(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
-        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return [] }
+        let processes = audioObjects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var apps: [String] = []
@@ -145,13 +224,17 @@ final class PrivacyMonitor {
         return result
     }
 
-    private static func isDefaultInputRunning() -> Bool {
+    private static func defaultInputDevice() -> AudioObjectID? {
         var address = address(kAudioHardwarePropertyDefaultInputDevice)
         var device = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr
-        else { return false }
-        return uint32(device, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+              device != kAudioObjectUnknown else { return nil }
+        return device
+    }
+
+    private static func isDefaultInputRunning() -> Bool {
+        defaultInputDevice().map { uint32($0, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1 } ?? false
     }
 
     // MARK: - Camera
@@ -162,15 +245,19 @@ final class PrivacyMonitor {
                                   mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
     }
 
-    private static func isCameraRunning() -> Bool {
+    private static func cameraDevices() -> [CMIOObjectID] {
         let system = CMIOObjectID(kCMIOObjectSystemObject)
         var address = cmioAddress(CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices))
         var size: UInt32 = 0
-        guard CMIOObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+        guard CMIOObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
         var devices = [CMIOObjectID](repeating: 0, count: Int(size) / MemoryLayout<CMIOObjectID>.size)
         var used: UInt32 = 0
-        guard CMIOObjectGetPropertyData(system, &address, 0, nil, size, &used, &devices) == noErr else { return false }
-        return devices.contains { device in
+        guard CMIOObjectGetPropertyData(system, &address, 0, nil, size, &used, &devices) == noErr else { return [] }
+        return devices
+    }
+
+    private static func isCameraRunning() -> Bool {
+        cameraDevices().contains { device in
             var running = cmioAddress(CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere))
             var value: UInt32 = 0
             var valueUsed: UInt32 = 0

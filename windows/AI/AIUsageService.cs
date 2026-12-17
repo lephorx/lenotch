@@ -121,7 +121,8 @@ internal static class UsageHttp
     public static async Task<string> Get(string url, Dictionary<string, string> headers, HttpMethod? method = null, string? body = null)
     {
         using var request = new HttpRequestMessage(method ?? HttpMethod.Get, url);
-        request.Headers.TryAddWithoutValidation("User-Agent", "Lenotch");
+        if (!headers.Keys.Any(name => name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)))
+            request.Headers.TryAddWithoutValidation("User-Agent", "Lenotch");
         foreach (var (name, value) in headers)
         {
             if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) continue;
@@ -796,9 +797,11 @@ public static class DeepSeekUsage
 
 // MARK: - Antigravity
 
-/// Google Antigravity's local language server (started by the app) reports each model's
-/// remaining quota. Its port and CSRF token come from the running process, so Antigravity
-/// has to be open; while it's closed the last reading stays.
+/// Google Antigravity: the app's local language server reports each model's remaining quota;
+/// its port and CSRF token come from the running process, so the app has to be open. Without
+/// it, the sign-in the Antigravity CLI (`agy`) or app keeps reads the same quotas from
+/// Google's Cloud Code API; Lenotch refreshes its token itself, so signing in once is
+/// enough. Otherwise the last reading stays.
 internal static class AntigravityUsage
 {
     private static ProviderUsage? lastReading;
@@ -812,13 +815,7 @@ internal static class AntigravityUsage
     public static async Task<ProviderUsage> Fetch()
     {
         var servers = await RunningServers();
-        if (servers.Count == 0)
-        {
-            if (lastReading != null) return lastReading;
-            if (!IsInstalled) throw UsageException.NotSetUp;
-            throw UsageException.Problem("Open Antigravity to read its usage");
-        }
-        var ports = await ListeningPorts();
+        var ports = servers.Count > 0 ? await ListeningPorts() : new Dictionary<int, List<int>>();
         foreach (var (pid, token) in servers)
         {
             if (!ports.TryGetValue(pid, out var list)) continue;
@@ -830,12 +827,27 @@ internal static class AntigravityUsage
                 return reading;
             }
         }
-        throw UsageException.Problem("Couldn't reach Antigravity");
+        try
+        {
+            if (await CliUsage() is { } reading)
+            {
+                lastReading = reading;
+                return reading;
+            }
+        }
+        catch (Exception) when (lastReading != null)
+        {
+            return lastReading;
+        }
+        if (lastReading != null) return lastReading;
+        if (!IsInstalled) throw UsageException.NotSetUp;
+        throw UsageException.Problem("Open Antigravity or agy to read its usage");
     }
 
     private static bool IsInstalled =>
         Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity"))
-        || Directory.Exists(UsageHttp.HomePath(".gemini", "antigravity"));
+        || Directory.Exists(UsageHttp.HomePath(".gemini", "antigravity"))
+        || Directory.Exists(UsageHttp.HomePath(".gemini", "antigravity-cli"));
 
     /// Antigravity's language servers: their PIDs and the CSRF token from their command lines.
     private static async Task<List<(int Pid, string Token)>> RunningServers()
@@ -904,27 +916,263 @@ internal static class AntigravityUsage
     {
         var status = root.Get("userStatus")!.Value;
         var plan = status.At("planStatus.planInfo.planName").AsString() ?? status.At("userTier.name").AsString();
-        // One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
-        // most used level counts.
-        var rows = new Dictionary<string, (double Used, DateTime? ResetsAt)>();
+        var quotas = new List<(string, JsonElement)>();
         if (status.At("cascadeModelConfigData.clientModelConfigs") is { ValueKind: JsonValueKind.Array } models)
             foreach (var model in models.EnumerateArray())
-            {
-                if (model.Get("quotaInfo") is not { } quota) continue;
-                // Protobuf JSON leaves out zero values: no fraction means nothing is left.
-                var remaining = Math.Clamp(quota.Get("remainingFraction").AsNumber() ?? 0, 0, 1);
-                var label = model.Get("label").AsString() ?? "Model";
-                var open = label.IndexOf('(');
-                if (open > 0) label = label[..open].Trim();
-                if (rows.TryGetValue(label, out var row) && row.Used >= 1 - remaining) continue;
-                rows[label] = (1 - remaining, quota.Get("resetTime").AsDate());
-            }
+                if (model.Get("quotaInfo") is { } quota) quotas.Add((model.Get("label").AsString() ?? "Model", quota));
+        return Reading(plan, quotas);
+    }
+
+    /// One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
+    /// most used level counts.
+    private static ProviderUsage Reading(string? plan, List<(string Label, JsonElement Quota)> quotas)
+    {
+        var rows = new Dictionary<string, (double Used, DateTime? ResetsAt)>();
+        foreach (var (fullLabel, quota) in quotas)
+        {
+            // Protobuf JSON leaves out zero values: no fraction means nothing is left.
+            var remaining = Math.Clamp(quota.Get("remainingFraction").AsNumber() ?? 0, 0, 1);
+            var label = fullLabel;
+            var open = label.IndexOf('(');
+            if (open > 0) label = label[..open].Trim();
+            if (rows.TryGetValue(label, out var row) && row.Used >= 1 - remaining) continue;
+            rows[label] = (1 - remaining, quota.Get("resetTime").AsDate());
+        }
         if (rows.Count == 0) throw UsageException.Problem("No model quotas reported");
         var windows = rows
             .OrderByDescending(row => row.Value.Used).ThenBy(row => row.Key, StringComparer.Ordinal)
             .Select(row => new UsageWindow(row.Key, row.Key, row.Value.Used, row.Value.ResetsAt))
             .ToList();
         return new ProviderUsage.Ok(plan, windows);
+    }
+
+    // MARK: CLI sign-in
+
+    private const string CloudCode = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
+
+    /// Antigravity's OAuth client (the one its sign-ins are issued to).
+    private const string ClientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+    /// An access token Lenotch refreshed itself, so one sign-in keeps working without agy.
+    private static (string Token, DateTime Expiry, string RefreshToken)? refreshed;
+    private static string? clientSecret;
+
+    /// Null when there's no Antigravity sign-in on this PC.
+    private static async Task<ProviderUsage?> CliUsage()
+    {
+        if (await AccessToken() is not { } token) return null;
+        // Cloud Code only answers Antigravity's own clients.
+        var headers = new Dictionary<string, string> { ["User-Agent"] = "antigravity", ["Authorization"] = $"Bearer {token}" };
+        using var assist = JsonDocument.Parse(await UsageHttp.Get(CloudCode + "loadCodeAssist", headers, HttpMethod.Post,
+            "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\"}}"));
+        var account = assist.RootElement;
+        var project = account.Get("cloudaicompanionProject").AsString() ?? account.At("cloudaicompanionProject.id").AsString();
+        var plan = account.At("paidTier.name").AsString() ?? account.At("currentTier.name").AsString();
+        var body = project == null ? "{}" : JsonSerializer.Serialize(new Dictionary<string, string> { ["project"] = project });
+        using var document = JsonDocument.Parse(await UsageHttp.Get(CloudCode + "fetchAvailableModels", headers, HttpMethod.Post, body));
+        var root = document.RootElement;
+        if (root.Get("models") is not { ValueKind: JsonValueKind.Object } models) throw UsageException.Problem("Usage unavailable right now");
+        return Reading(plan, CliQuotas(models, root));
+    }
+
+    /// A fresh access token: agy's or the app's when still valid, otherwise refreshed here
+    /// from their refresh token (which stays valid until that sign-in is revoked).
+    private static async Task<string?> AccessToken()
+    {
+        // agy keeps its sign-in with go-keyring (Credential Manager, "gemini:antigravity"); the
+        // app's standalone sign-in file has the same shape.
+        var stored = new List<string>();
+        if (Credentials.Read("gemini:antigravity") is { } keyring) stored.Add(keyring);
+        try { stored.Add(File.ReadAllText(UsageHttp.HomePath(".gemini", "jetski-standalone-oauth-token"))); }
+        catch (Exception) { }
+        var signIns = new List<(string Token, DateTime Expiry, string? RefreshToken)>();
+        foreach (var text in stored)
+        {
+            try
+            {
+                using var signInJson = JsonDocument.Parse(text);
+                var root = signInJson.RootElement;
+                if (root.At("token.access_token").AsString() is not { Length: > 0 } token) continue;
+                signIns.Add((token, root.At("token.expiry").AsDate() ?? DateTime.MaxValue, root.At("token.refresh_token").AsString()));
+            }
+            catch (JsonException) { }
+        }
+        if (signIns.Count == 0) return null;
+
+        var soon = DateTime.UtcNow.AddSeconds(60);
+        var best = signIns.MaxBy(signIn => signIn.Expiry);
+        if (best.Expiry > soon) return best.Token;
+        var refreshTokens = signIns.Select(signIn => signIn.RefreshToken).OfType<string>().Where(token => token.Length > 0).ToList();
+        if (refreshed is { } cached && cached.Expiry > soon && refreshTokens.Contains(cached.RefreshToken)) return cached.Token;
+
+        var problem = "Sign in to Antigravity again";
+        foreach (var refreshToken in refreshTokens)
+        {
+            try
+            {
+                var (token, lifetime) = await Refresh(refreshToken);
+                refreshed = (token, DateTime.UtcNow.AddSeconds(lifetime), refreshToken);
+                return token;
+            }
+            catch (UsageException error) when (error.Message.Length > 0) { problem = error.Message; }
+        }
+        throw UsageException.Problem(problem);
+    }
+
+    private static async Task<(string, double)> Refresh(string refreshToken)
+    {
+        if (await Secret() is not { } secret) throw UsageException.Problem("Run agy to refresh");
+        using var response = await Http.Client.PostAsync("https://oauth2.googleapis.com/token", new FormUrlEncodedContent(
+            new Dictionary<string, string>
+            {
+                ["client_id"] = ClientId, ["client_secret"] = secret,
+                ["refresh_token"] = refreshToken, ["grant_type"] = "refresh_token",
+            }));
+        if (response.StatusCode == HttpStatusCode.TooManyRequests) throw new UsageException(UsageException.Kind.RateLimited);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        if (!response.IsSuccessStatusCode || document.RootElement.Get("access_token").AsString() is not { } token)
+            throw UsageException.Problem("Sign in to Antigravity again");
+        return (token, document.RootElement.Get("expires_in").AsNumber() ?? 3600);
+    }
+
+    /// Antigravity's OAuth client secret (an installed-app secret, so not confidential) isn't
+    /// copied into Lenotch: it's read from the installed agy or Antigravity, once per launch.
+    /// Candidates are tried against the token endpoint; the binaries hold several.
+    private static async Task<string?> Secret()
+    {
+        if (clientSecret != null) return clientSecret;
+        var binaries = new List<string> { UsageHttp.HomePath(".local", "bin", "agy.exe") };
+        var app = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity");
+        try
+        {
+            if (Directory.Exists(app))
+                binaries.AddRange(Directory.EnumerateFiles(app, "language_server*.exe", SearchOption.AllDirectories));
+        }
+        catch (Exception) { }
+        foreach (var path in binaries)
+            foreach (var candidate in SecretCandidates(path))
+                if (await IsValidSecret(candidate)) return clientSecret = candidate;
+        return null;
+    }
+
+    /// "GOCSPX-" plus 28 URL-safe characters.
+    private static List<string> SecretCandidates(string path)
+    {
+        var found = new List<string>();
+        try
+        {
+            var data = File.ReadAllBytes(path);
+            var marker = Encoding.ASCII.GetBytes("GOCSPX-");
+            var span = data.AsSpan();
+            for (var start = 0; start < data.Length;)
+            {
+                var index = span[start..].IndexOf(marker);
+                if (index < 0) break;
+                index += start;
+                var end = index + marker.Length + 28;
+                if (end <= data.Length)
+                {
+                    var text = Encoding.ASCII.GetString(data, index, end - index);
+                    if (text[marker.Length..].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') && !found.Contains(text))
+                        found.Add(text);
+                }
+                start = index + marker.Length;
+            }
+        }
+        catch (Exception) { }
+        return found;
+    }
+
+    /// A wrong secret is "invalid_client"; a right one gets past that to the (bogus) grant.
+    private static async Task<bool> IsValidSecret(string secret)
+    {
+        try
+        {
+            using var response = await Http.Client.PostAsync("https://oauth2.googleapis.com/token", new FormUrlEncodedContent(
+                new Dictionary<string, string>
+                {
+                    ["client_id"] = ClientId, ["client_secret"] = secret,
+                    ["refresh_token"] = "x", ["grant_type"] = "refresh_token",
+                }));
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            return document.RootElement.Get("error").AsString() is { } error && error != "invalid_client";
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// The agent's model picker (agentModelSorts) plus the Gemini tiers; every named model if
+    /// the picker isn't listed. Image, tab-completion and internal models are left out.
+    private static List<(string, JsonElement)> CliQuotas(JsonElement models, JsonElement root)
+    {
+        var ids = new List<string>();
+        var labels = new Dictionary<string, string>();
+        var hasSorts = false;
+        if (root.Get("agentModelSorts") is { ValueKind: JsonValueKind.Array } sorts)
+            foreach (var sort in sorts.EnumerateArray())
+            {
+                hasSorts = true;
+                if (sort.Get("groups") is not { ValueKind: JsonValueKind.Array } groups) continue;
+                foreach (var group in groups.EnumerateArray())
+                    if (group.Get("modelIds") is { ValueKind: JsonValueKind.Array } modelIds)
+                        ids.AddRange(modelIds.EnumerateArray().Select(id => id.GetString() ?? ""));
+            }
+        string? First(string tier) => root.At($"tieredModelIds.{tier}.0").AsString();
+        var pro = First("pro");
+        var flash = First("flash");
+        if (pro != null) { labels[pro] = flash == pro ? "Gemini" : "Gemini Pro"; ids.Add(pro); }
+        if (flash != null && flash != pro) { labels[flash] = "Gemini Flash"; ids.Add(flash); }
+        if (!hasSorts)
+        {
+            var images = root.Get("imageGenerationModelIds") is { ValueKind: JsonValueKind.Array } list
+                ? list.EnumerateArray().Select(id => id.GetString()).ToHashSet() : new HashSet<string?>();
+            ids.AddRange(models.EnumerateObject()
+                .Where(model => model.Value.Get("displayName").AsString() != null && !images.Contains(model.Name))
+                .Select(model => model.Name).OrderBy(name => name, StringComparer.Ordinal));
+        }
+        var quotas = new List<(string, JsonElement)>();
+        foreach (var id in ids.Distinct())
+        {
+            if (models.Get(id) is not { } model || model.Get("quotaInfo") is not { } quota) continue;
+            var label = labels.GetValueOrDefault(id) ?? model.Get("displayName").AsString();
+            if (label != null) quotas.Add((label, quota.Clone()));
+        }
+        return quotas;
+    }
+
+    /// Generic credentials from Windows Credential Manager (what go-keyring writes).
+    private static class Credentials
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Credential
+        {
+            public uint Flags, Type;
+            public string TargetName, Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persist, AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias, UserName;
+        }
+
+        [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredRead(string target, uint type, uint flags, out IntPtr credential);
+
+        [DllImport("advapi32.dll")]
+        private static extern void CredFree(IntPtr buffer);
+
+        public static string? Read(string target)
+        {
+            if (!OperatingSystem.IsWindows() || !CredRead(target, 1 /* CRED_TYPE_GENERIC */, 0, out var pointer)) return null;
+            try
+            {
+                var credential = Marshal.PtrToStructure<Credential>(pointer);
+                if (credential.CredentialBlob == IntPtr.Zero || credential.CredentialBlobSize == 0) return null;
+                var bytes = new byte[credential.CredentialBlobSize];
+                Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
+                return Encoding.UTF8.GetString(bytes);
+            }
+            finally { CredFree(pointer); }
+        }
     }
 }
 

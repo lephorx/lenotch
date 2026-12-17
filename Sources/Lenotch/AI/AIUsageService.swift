@@ -739,21 +739,16 @@ enum DeepSeekUsage {
 
 // MARK: - Antigravity
 
-/// Google Antigravity has no usage endpoint of its own to call with a stored sign-in; its
-/// local language server (started by the app) reports each model's remaining quota. The
-/// server's port and CSRF token come from the running process, so Antigravity has to be
-/// open; while it's closed the last reading stays.
+/// Google Antigravity: the app's local language server reports each model's remaining
+/// quota; its port and CSRF token come from the running process, so the app has to be
+/// open. Without it, the sign-in the Antigravity CLI (`agy`) or app keeps reads the same
+/// quotas from Google's Cloud Code API; Lenotch refreshes its token itself, so signing in
+/// once is enough. Otherwise the last reading stays.
 enum AntigravityUsage {
     private static var lastReading: ProviderUsage?
 
     static func fetch() async throws -> ProviderUsage {
-        let servers = await runningServers()
-        guard !servers.isEmpty else {
-            if let lastReading { return lastReading }
-            guard isInstalled else { throw UsageError.notSetUp }
-            throw UsageError.problem("Open Antigravity to read its usage")
-        }
-        for server in servers {
+        for server in await runningServers() {
             for port in await listeningPorts(server.pid) {
                 guard let root = await userStatus(port: port, token: server.token) else { continue }
                 let reading = try usage(from: root)
@@ -761,7 +756,18 @@ enum AntigravityUsage {
                 return reading
             }
         }
-        throw UsageError.problem("Couldn't reach Antigravity")
+        do {
+            if let reading = try await cliUsage() {
+                lastReading = reading
+                return reading
+            }
+        } catch {
+            if let lastReading { return lastReading }
+            throw error
+        }
+        if let lastReading { return lastReading }
+        guard isInstalled else { throw UsageError.notSetUp }
+        throw UsageError.problem("Open Antigravity or agy to read its usage")
     }
 
     private static var isInstalled: Bool {
@@ -769,6 +775,7 @@ enum AntigravityUsage {
         return FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
             || FileManager.default.fileExists(atPath: home.appendingPathComponent("Applications/Antigravity.app").path)
             || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity").path)
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity-cli").path)
     }
 
     /// Antigravity's language servers: their PIDs and the CSRF token from their arguments.
@@ -831,14 +838,19 @@ enum AntigravityUsage {
         let plan = (JSONValue.value(at: "planStatus.planInfo.planName", in: status)
             ?? JSONValue.value(at: "userTier.name", in: status)) as? String
         let models = JSONValue.value(at: "cascadeModelConfigData.clientModelConfigs", in: status) as? [[String: Any]] ?? []
-        // One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
-        // most used level counts.
+        return try reading(plan: plan, quotas: models.compactMap { model in
+            (model["quotaInfo"] as? [String: Any]).map { (model["label"] as? String ?? "Model", $0) }
+        })
+    }
+
+    /// One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
+    /// most used level counts.
+    private static func reading(plan: String?, quotas: [(label: String, quota: [String: Any])]) throws -> ProviderUsage {
         var rows: [String: (used: Double, resetsAt: Date?)] = [:]
-        for model in models {
-            guard let quota = model["quotaInfo"] as? [String: Any] else { continue }
+        for (label, quota) in quotas {
             // Protobuf JSON leaves out zero values: no fraction means nothing is left.
             let remaining = min(max(JSONValue.number(quota["remainingFraction"]) ?? 0, 0), 1)
-            let label = shortLabel(model["label"] as? String ?? "Model")
+            let label = shortLabel(label)
             if let row = rows[label], row.used >= 1 - remaining { continue }
             rows[label] = (1 - remaining, JSONValue.date(quota["resetTime"]))
         }
@@ -847,6 +859,178 @@ enum AntigravityUsage {
             .sorted { $0.value.used != $1.value.used ? $0.value.used > $1.value.used : $0.key < $1.key }
             .map { UsageWindow(id: $0.key, label: $0.key, used: $0.value.used, resetsAt: $0.value.resetsAt) }
         return .ok(plan: plan, windows: windows)
+    }
+
+    // MARK: CLI sign-in
+
+    private struct CLISignIn: Decodable {
+        struct Token: Decodable {
+            let access_token: String
+            let refresh_token: String?
+            let expiry: String?
+        }
+        let token: Token
+    }
+
+    private static let cloudCode = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
+    /// Cloud Code only answers Antigravity's own clients.
+    private static let cloudHeaders = ["User-Agent": "antigravity", "Content-Type": "application/json"]
+    /// Antigravity's OAuth client (the one its sign-ins are issued to).
+    private static let clientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+    /// An access token Lenotch refreshed itself, so one sign-in keeps working without agy.
+    private static var refreshed: (token: String, expiry: Date, refreshToken: String)?
+    private static var clientSecret: String?
+
+    /// nil when there's no Antigravity sign-in on this Mac.
+    private static func cliUsage() async throws -> ProviderUsage? {
+        let token = try await accessToken()
+        guard let token else { return nil }
+        var headers = cloudHeaders
+        headers["Authorization"] = "Bearer \(token)"
+
+        let assist = try await UsageHTTP.get(URL(string: cloudCode + "loadCodeAssist")!, headers: headers, method: "POST",
+                                             body: Data(#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#.utf8))
+        let account = JSONValue.object(assist) ?? [:]
+        let project = (account["cloudaicompanionProject"] as? String)
+            ?? JSONValue.value(at: "cloudaicompanionProject.id", in: account) as? String
+        let plan = (JSONValue.value(at: "paidTier.name", in: account) ?? JSONValue.value(at: "currentTier.name", in: account)) as? String
+        let body = (try? JSONSerialization.data(withJSONObject: project.map { ["project": $0] } ?? [:])) ?? Data("{}".utf8)
+        let data = try await UsageHTTP.get(URL(string: cloudCode + "fetchAvailableModels")!, headers: headers,
+                                           method: "POST", body: body)
+        guard let root = JSONValue.object(data), let models = root["models"] as? [String: [String: Any]] else {
+            throw UsageError.problem("Usage unavailable right now")
+        }
+        return try reading(plan: plan, quotas: cliQuotas(models: models, root: root))
+    }
+
+    /// A fresh access token: agy's or the app's when still valid, otherwise refreshed here
+    /// from their refresh token (which stays valid until that sign-in is revoked).
+    private static func accessToken() async throws -> String? {
+        // agy keeps its sign-in with go-keyring, through /usr/bin/security, so reading it doesn't
+        // prompt; the app's standalone sign-in file has the same shape.
+        var stored: [String] = []
+        if let keyring = await UsageHTTP.run("/usr/bin/security",
+                                             ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]) {
+            let prefix = "go-keyring-base64:"
+            if !keyring.hasPrefix(prefix) {
+                stored.append(keyring)
+            } else if let data = Data(base64Encoded: String(keyring.dropFirst(prefix.count))),
+                      let text = String(data: data, encoding: .utf8) {
+                stored.append(text)
+            }
+        }
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/jetski-standalone-oauth-token")
+        if let text = try? String(contentsOf: file, encoding: .utf8) { stored.append(text) }
+        let signIns = stored.compactMap { try? JSONDecoder().decode(CLISignIn.self, from: Data($0.utf8)) }
+            .filter { !$0.token.access_token.isEmpty }
+        guard !signIns.isEmpty else { return nil }
+
+        let soon = Date().addingTimeInterval(60)
+        let expiry = { (signIn: CLISignIn) in signIn.token.expiry.flatMap(UsageHTTP.isoDate) ?? .distantFuture }
+        if let best = signIns.max(by: { expiry($0) < expiry($1) }), expiry(best) > soon { return best.token.access_token }
+        let refreshTokens = signIns.compactMap(\.token.refresh_token).filter { !$0.isEmpty }
+        if let refreshed, refreshed.expiry > soon, refreshTokens.contains(refreshed.refreshToken) { return refreshed.token }
+
+        var problem = "Sign in to Antigravity again"
+        for refreshToken in refreshTokens {
+            do {
+                let (token, lifetime) = try await refresh(refreshToken)
+                refreshed = (token, Date().addingTimeInterval(lifetime), refreshToken)
+                return token
+            } catch UsageError.problem(let message) {
+                problem = message
+            }
+        }
+        throw UsageError.problem(problem)
+    }
+
+    private static func refresh(_ refreshToken: String) async throws -> (String, TimeInterval) {
+        guard let secret = await secret() else { throw UsageError.problem("Run agy to refresh") }
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "client_id", value: clientID), URLQueryItem(name: "client_secret", value: secret),
+                           URLQueryItem(name: "refresh_token", value: refreshToken),
+                           URLQueryItem(name: "grant_type", value: "refresh_token")]
+        let data: Data
+        do {
+            data = try await UsageHTTP.get(URL(string: "https://oauth2.googleapis.com/token")!,
+                                           headers: ["Content-Type": "application/x-www-form-urlencoded"], method: "POST",
+                                           body: Data((form.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8))
+        } catch UsageError.problem {
+            // invalid_grant: the sign-in was revoked or replaced.
+            throw UsageError.problem("Sign in to Antigravity again")
+        }
+        guard let root = JSONValue.object(data), let token = root["access_token"] as? String else {
+            throw UsageError.problem("Sign in to Antigravity again")
+        }
+        return (token, JSONValue.number(root["expires_in"]) ?? 3600)
+    }
+
+    /// Antigravity's OAuth client secret (an installed-app secret, so not confidential) isn't
+    /// copied into Lenotch: it's read from the installed agy or Antigravity, once per launch.
+    /// Candidates are tried against the token endpoint; the binaries hold several.
+    private static func secret() async -> String? {
+        if let clientSecret { return clientSecret }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let binaries = ["\(home)/.local/bin/agy", "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+                        "\(home)/Applications/Antigravity.app/Contents/Resources/bin/language_server"]
+        for path in binaries {
+            for candidate in secretCandidates(in: path) where await isValidSecret(candidate) {
+                clientSecret = candidate
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// "GOCSPX-" plus 28 URL-safe characters.
+    private static func secretCandidates(in path: String) -> [String] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else { return [] }
+        let marker = Data("GOCSPX-".utf8)
+        var found: [String] = []
+        var start = data.startIndex
+        while let range = data.range(of: marker, in: start..<data.endIndex) {
+            let end = range.upperBound + 28
+            if end <= data.endIndex,
+               let text = String(data: data[range.lowerBound..<end], encoding: .ascii),
+               text.dropFirst(7).allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+               !found.contains(text) { found.append(text) }
+            start = range.upperBound
+        }
+        return found
+    }
+
+    /// A wrong secret is "invalid_client"; a right one gets past that to the (bogus) grant.
+    private static func isValidSecret(_ secret: String) async -> Bool {
+        var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("client_id=\(clientID)&client_secret=\(secret)&grant_type=refresh_token&refresh_token=x".utf8)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (data, _) = try? await session.data(for: request), let root = JSONValue.object(data) else { return false }
+        return root["error"] as? String != "invalid_client"
+    }
+
+    /// The agent's model picker (agentModelSorts) plus the Gemini tiers; every named model if
+    /// the picker isn't listed. Image, tab-completion and internal models are left out.
+    private static func cliQuotas(models: [String: [String: Any]], root: [String: Any]) -> [(label: String, quota: [String: Any])] {
+        let sorts = root["agentModelSorts"] as? [[String: Any]] ?? []
+        var ids = sorts.flatMap { ($0["groups"] as? [[String: Any]] ?? []).flatMap { $0["modelIds"] as? [String] ?? [] } }
+        var labels: [String: String] = [:]
+        let tiers = root["tieredModelIds"] as? [String: [String]] ?? [:]
+        let pro = tiers["pro"]?.first, flash = tiers["flash"]?.first
+        if let pro { labels[pro] = flash == pro ? "Gemini" : "Gemini Pro"; ids.append(pro) }
+        if let flash, flash != pro { labels[flash] = "Gemini Flash"; ids.append(flash) }
+        if sorts.isEmpty {
+            let images = Set(root["imageGenerationModelIds"] as? [String] ?? [])
+            ids += models.keys.filter { models[$0]?["displayName"] is String && !images.contains($0) }.sorted()
+        }
+        var seen = Set<String>()
+        return ids.compactMap { id in
+            guard seen.insert(id).inserted, let model = models[id], let quota = model["quotaInfo"] as? [String: Any],
+                  let label = labels[id] ?? model["displayName"] as? String else { return nil }
+            return (label, quota)
+        }
     }
 
     /// "Gemini 3 Pro (High)" → "Gemini 3 Pro".
