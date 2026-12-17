@@ -41,9 +41,13 @@ protocol PlaybackProvider: AnyObject {
     func setShuffle(_ enabled: Bool)
     func setRepeat(_ mode: RepeatMode)
     func setFavorite(_ favorite: Bool)
+    /// Whether the position is on screen (an open notch): providers that poll then poll
+    /// often, otherwise they rely on the player's change notifications.
+    func setLiveUpdates(_ live: Bool)
 }
 
 extension PlaybackProvider {
     var repeatModes: [RepeatMode] { [.off, .all, .one] }
     func setFavorite(_ favorite: Bool) {}
+    func setLiveUpdates(_ live: Bool) {}
 }

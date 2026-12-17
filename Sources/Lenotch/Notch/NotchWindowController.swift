@@ -13,6 +13,11 @@ final class NotchWindowController {
     private static let tooltipHeight: CGFloat = 320
     private let model: NotchViewModel
     private var monitors: [Any] = []
+    /// Pointer-move monitors, installed only while needed (see `updateMoveMonitors`).
+    private var moveMonitors: [Any] = []
+    private var proximityTimer: Timer?
+    /// One-shot monitors that restart the proximity checks on the next pointer move.
+    private var wakeMonitors: [Any] = []
     private var pendingTransition: DispatchWorkItem?
     private var introEnd: DispatchWorkItem?
     /// Drag pasteboard change count at the last mouse down; a change while
@@ -91,6 +96,9 @@ final class NotchWindowController {
 
     deinit {
         monitors.forEach(NSEvent.removeMonitor)
+        moveMonitors.forEach(NSEvent.removeMonitor)
+        wakeMonitors.forEach(NSEvent.removeMonitor)
+        proximityTimer?.invalidate()
         accessibilityWait?.invalidate()
         mediaKeys.stop()
         model.camera.stop()
@@ -136,18 +144,20 @@ final class NotchWindowController {
     // MARK: - Mouse
 
     private func installMouseMonitors() {
-        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        let events: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] event in
-            self?.handle(event)
+            self?.handle(event.type)
         }) {
             monitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] event in
-            self?.handle(event)
+            self?.handle(event.type)
             return event
         }) {
             monitors.append(local)
         }
+        startProximityChecks()
+        updateMoveMonitors()
         // Scroll events only reach the panel while the notch is open and under the pointer.
         if let scroll = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
             self?.handleSwipe(event) ?? event
@@ -163,6 +173,74 @@ final class NotchWindowController {
         }) {
             monitors.append(rightClick)
         }
+    }
+
+    /// Checks whether the pointer is near the notch 10× a second while it moves. Once it has
+    /// been still for a second the checks stop, and the next move (one event) starts them again.
+    private func startProximityChecks() {
+        wakeMonitors.forEach(NSEvent.removeMonitor)
+        wakeMonitors = []
+        guard proximityTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.updateMoveMonitors() }
+        timer.tolerance = 0.03
+        RunLoop.main.add(timer, forMode: .common)
+        proximityTimer = timer
+    }
+
+    private func pauseProximityChecks() {
+        proximityTimer?.invalidate()
+        proximityTimer = nil
+        // Installed move monitors restart the checks themselves.
+        guard wakeMonitors.isEmpty, moveMonitors.isEmpty else { return }
+        let wake = { [weak self] in
+            guard let self, !wakeMonitors.isEmpty else { return }
+            startProximityChecks()
+            updateMoveMonitors()
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: { _ in wake() }) {
+            wakeMonitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved, handler: { event in wake(); return event }) {
+            wakeMonitors.append(local)
+        }
+    }
+
+    /// Every pointer move on any screen is a window-server event to receive and decode, which
+    /// was most of Lenotch's idle CPU. Moves are only subscribed to while they matter: the notch
+    /// is open, a hover/close is pending, or the pointer is near the notch.
+    private func updateMoveMonitors() {
+        let wantedAnyway = model.state == .open || pendingTransition != nil
+        // Nothing changes while the pointer is still (the hover logic only ever followed moves).
+        let still = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
+        if still > 1, pendingTransition == nil { pauseProximityChecks() }
+        if !wantedAnyway, moveMonitors.isEmpty, still > 0.15 { return }
+        let near = model.geometry.rect(for: model.currentSize).insetBy(dx: -80, dy: -80).contains(NSEvent.mouseLocation)
+        let wanted = near || wantedAnyway
+        if wanted, moveMonitors.isEmpty {
+            if let global = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] event in
+                self?.pointerMoved(event.type)
+            }) {
+                moveMonitors.append(global)
+            }
+            if let local = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] event in
+                self?.pointerMoved(event.type)
+                return event
+            }) {
+                moveMonitors.append(local)
+            }
+            // The pointer may have reached the notch and stopped before the monitor existed.
+            handle(.mouseMoved)
+        } else if !wanted, !moveMonitors.isEmpty {
+            moveMonitors.forEach(NSEvent.removeMonitor)
+            moveMonitors = []
+            // Same as a move outside the hot zone.
+            hoverOpenBlocked = false
+        }
+    }
+
+    private func pointerMoved(_ type: NSEvent.EventType) {
+        if proximityTimer == nil { startProximityChecks() }
+        handle(type)
     }
 
     // MARK: - Swipe between tabs
@@ -422,13 +500,13 @@ final class NotchWindowController {
         DispatchQueue.main.asyncAfter(deadline: .now() + model.settings.trackPeekDuration, execute: end)
     }
 
-    private func handle(_ event: NSEvent) {
+    private func handle(_ type: NSEvent.EventType) {
         guard !model.isShowingIntro, !model.isShowingAppearancePreview else { return }
         let location = NSEvent.mouseLocation
         let geometry = model.geometry
         let settings = model.settings
 
-        if event.type == .leftMouseDown {
+        if type == .leftMouseDown {
             dragChangeCount = NSPasteboard(name: .drag).changeCount
         }
 
@@ -444,13 +522,13 @@ final class NotchWindowController {
                 return
             }
 
-            if event.type == .leftMouseDragged, isDraggingContent, settings.openShelfOnDrag, settings.showsShelfTab {
+            if type == .leftMouseDragged, isDraggingContent, settings.openShelfOnDrag, settings.showsShelfTab {
                 cancelPending()
                 model.selectedPage = .shelf
                 setState(.open)
             } else if settings.openMode == .click {
-                if event.type == .leftMouseDown { setState(.open) }
-            } else if event.type == .mouseMoved, !hoverOpenBlocked {
+                if type == .leftMouseDown { setState(.open) }
+            } else if type == .mouseMoved, !hoverOpenBlocked {
                 schedule(after: settings.hoverDelay) { [weak self] in self?.setState(.open) }
             }
 
@@ -469,7 +547,7 @@ final class NotchWindowController {
                 // Keep it open until the pointer has been inside once, or the user clicks elsewhere.
                 if inside {
                     openedByKeyboard = false
-                } else if event.type == .leftMouseDown {
+                } else if type == .leftMouseDown {
                     openedByKeyboard = false
                     setState(.closed)
                 }
