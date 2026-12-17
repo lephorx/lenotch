@@ -17,7 +17,7 @@ using Lenotch.Services;
 
 namespace Lenotch.Settings;
 
-public enum SettingsSection { General, Look, Music, Calendar, Weather, Shelf, Timer, AIUsage, MicCamera, Network, Crypto, About }
+public enum SettingsSection { General, Look, Music, Calendar, Weather, Shelf, Timer, AIUsage, MicCamera, Network, Crypto, About, PatchNotes }
 
 /// Lenotch's settings: a sidebar of sections, each a page of grouped rows.
 public sealed class SettingsWindow : Window
@@ -126,6 +126,7 @@ public sealed class SettingsWindow : Window
             ("Lenotch", new[]
             {
                 (SettingsSection.About, "About & Updates", Glyphs.Info, Color.FromRgb(142, 142, 147)),
+                (SettingsSection.PatchNotes, "Patch Notes", Glyphs.Info, Color.FromRgb(99, 99, 102)),
             }),
         };
 
@@ -201,6 +202,7 @@ public sealed class SettingsWindow : Window
                      SettingsSection.MicCamera => MicCameraPage(),
                      SettingsSection.Network => NetworkPage(),
                      SettingsSection.Crypto => CryptoPage(),
+                     SettingsSection.PatchNotes => PatchNotesPage(),
                      _ => AboutPage(),
                  })
             page.Children.Add(element);
@@ -453,6 +455,44 @@ public sealed class SettingsWindow : Window
             ButtonRow("Lenotch on GitHub", "github.com/lephorx/lenotch", "Open", () => OpenUrl("https://github.com/lephorx/lenotch")),
             ButtonRow("Settings folder", AppSettings.Folder, "Show", () => OpenUrl(AppSettings.Folder)),
             ButtonRow("Replay the intro", null, "Play", playIntro));
+    }
+
+    // MARK: - Patch notes
+
+    /// Every version's notes, newest first, from the release-notes files built into Lenotch.exe.
+    private IEnumerable<UIElement> PatchNotesPage()
+    {
+        var assembly = typeof(SettingsWindow).Assembly;
+        var releases = assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith("release-notes/v") && name.EndsWith(".md"))
+            .Select(name =>
+            {
+                var version = name["release-notes/v".Length..^".md".Length];
+                using var stream = assembly.GetManifestResourceStream(name)!;
+                using var reader = new StreamReader(stream);
+                var items = reader.ReadToEnd().Split('\n')
+                    .Select(line => line.Trim())
+                    .Where(line => line.StartsWith("- ") || line.StartsWith("* "))
+                    .Select(line => line[2..].Replace("**", "").Replace("`", ""))
+                    .ToList();
+                return (version, items);
+            })
+            .Where(release => release.items.Count > 0)
+            .OrderByDescending(release => Version.TryParse(release.version, out var v) ? v : new Version(0, 0))
+            .ToList();
+        if (releases.Count == 0) yield return Note("No patch notes in this build.");
+        foreach (var (version, items) in releases)
+        {
+            var title = version == UpdateService.CurrentVersionText ? $"Lenotch {version} (installed)" : $"Lenotch {version}";
+            yield return Group(title, items.Select(item =>
+            {
+                var text = Ui.Text("•  " + item, 13, FontWeights.Normal, TextBrush);
+                text.TextWrapping = TextWrapping.Wrap;
+                text.TextTrimming = TextTrimming.None;
+                text.Margin = new Thickness(14, 10, 14, 10);
+                return (UIElement)text;
+            }).ToArray());
+        }
     }
 
     // MARK: - AI usage

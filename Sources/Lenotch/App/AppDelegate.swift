@@ -156,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showSettings() {
-        windows.show(id: "settings", title: "Lenotch Settings") {
+        windows.show(id: "settings", title: "Lenotch Settings", sidebar: true) {
             SettingsView(settings: settings, shelf: shelf, permissions: permissions,
                          updater: updater,
                          showOnboarding: { [weak self] in self?.showOnboarding() },

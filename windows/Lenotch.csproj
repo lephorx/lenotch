@@ -40,6 +40,8 @@
     <Resource Include="Assets\logo-white.png" />
     <Resource Include="Assets\Lenotch.ico" />
     <Resource Include="Assets\Tray.ico" />
+    <!-- Settings → Patch Notes reads these. -->
+    <EmbeddedResource Include="..\release-notes\v*.md" LogicalName="release-notes/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
