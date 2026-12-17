@@ -15,17 +15,25 @@ final class MediaKeyTap {
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var tapMask: CGEventMask = 0
 
     var isRunning: Bool { tap != nil }
 
     /// Starts the tap if Accessibility is allowed; never asks.
     @discardableResult
     func start() -> Bool {
-        guard tap == nil else { return true }
-        guard AXIsProcessTrusted() else { return false }
         // NX_SYSDEFINED (14) carries the media keys; some keyboards send brightness as key downs.
-        let mask = CGEventMask(1 << 14) | CGEventMask(1 << CGEventType.keyDown.rawValue)
-            | CGEventMask(1 << CGEventType.keyUp.rawValue)
+        // Ordinary key events are only tapped when brightness is taken over: an active tap on
+        // them puts Lenotch in the path of every keystroke on the Mac.
+        var mask = CGEventMask(1 << 14)
+        if handlesBrightness {
+            mask |= CGEventMask(1 << CGEventType.keyDown.rawValue) | CGEventMask(1 << CGEventType.keyUp.rawValue)
+        }
+        if tap != nil {
+            if mask == tapMask { return true }
+            stop()
+        }
+        guard AXIsProcessTrusted() else { return false }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
@@ -36,6 +44,7 @@ final class MediaKeyTap {
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
         self.tap = tap
+        tapMask = mask
         source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)

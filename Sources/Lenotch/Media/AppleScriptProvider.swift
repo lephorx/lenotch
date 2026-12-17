@@ -88,7 +88,7 @@ final class AppleScriptProvider: PlaybackProvider {
     private var changeObserver: NSObjectProtocol?
 
     /// The player announces every change system-wide; reading right away makes
-    /// song changes show up instantly instead of at the next once-a-second poll.
+    /// song changes show up instantly, without polling.
     private var changeNotification: Notification.Name {
         switch player {
         case .spotify: Notification.Name("com.spotify.client.PlaybackStateChanged")
@@ -100,13 +100,44 @@ final class AppleScriptProvider: PlaybackProvider {
         self.player = player
     }
 
+    /// Each poll is an Apple Event round trip to the player, so it's polled once a second only
+    /// while the position is on screen (an open notch). Closed, the player's change
+    /// notifications (play/pause, song changes) and its launch/quit are all that's read;
+    /// opening the notch reads at once, so position, shuffle and repeat are fresh.
+    private var isLive = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    func setLiveUpdates(_ live: Bool) {
+        guard live != isLive else { return }
+        isLive = live
+        if let timer { schedule(timer) }
+    }
+
+    private func schedule(_ timer: DispatchSourceTimer) {
+        if isLive {
+            timer.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(100))
+        } else {
+            timer.schedule(deadline: .distantFuture, repeating: .never)
+        }
+    }
+
     func start() {
         guard timer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: 1)
+        schedule(timer)
         timer.setEventHandler { [weak self] in self?.poll() }
         timer.resume()
         self.timer = timer
+        queue.async { [weak self] in self?.poll() }
+        let center = NSWorkspace.shared.notificationCenter
+        let bundleID = player.bundleIdentifier
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard let self, app?.bundleIdentifier == bundleID else { return }
+                queue.async { self.poll() }
+            })
+        }
         changeObserver = DistributedNotificationCenter.default().addObserver(
             forName: changeNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -120,6 +151,8 @@ final class AppleScriptProvider: PlaybackProvider {
         timer = nil
         if let changeObserver { DistributedNotificationCenter.default().removeObserver(changeObserver) }
         changeObserver = nil
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        workspaceObservers = []
     }
 
     func togglePlayPause() { command("playpause") }

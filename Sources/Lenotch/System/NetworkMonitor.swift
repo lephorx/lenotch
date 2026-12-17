@@ -18,6 +18,7 @@ final class NetworkMonitor {
             if isEnabled {
                 last = Self.counters()
                 timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+                timer?.tolerance = 0.2  // tick() measures the real interval
             } else {
                 timer?.invalidate()
                 timer = nil
