@@ -748,7 +748,8 @@ enum AntigravityUsage {
     private static var lastReading: ProviderUsage?
 
     static func fetch() async throws -> ProviderUsage {
-        for server in await runningServers() {
+        let servers = await runningServers()
+        for server in servers {
             for port in await listeningPorts(server.pid) {
                 guard let root = await userStatus(port: port, token: server.token) else { continue }
                 let reading = try usage(from: root)
@@ -766,8 +767,9 @@ enum AntigravityUsage {
             throw error
         }
         if let lastReading { return lastReading }
-        guard isInstalled else { throw UsageError.notSetUp }
-        throw UsageError.problem("Open Antigravity or agy to read its usage")
+        guard isInstalled || !servers.isEmpty else { throw UsageError.notSetUp }
+        throw UsageError.problem(servers.isEmpty ? "No Antigravity sign-in found: sign in to agy or Antigravity"
+                                                 : "Antigravity is open but didn't share its usage")
     }
 
     private static var isInstalled: Bool {
@@ -863,13 +865,11 @@ enum AntigravityUsage {
 
     // MARK: CLI sign-in
 
-    private struct CLISignIn: Decodable {
-        struct Token: Decodable {
-            let access_token: String
-            let refresh_token: String?
-            let expiry: String?
-        }
-        let token: Token
+    /// A Google sign-in as Antigravity's tools save it (golang.org/x/oauth2's token).
+    private struct CLISignIn {
+        let accessToken: String
+        let refreshToken: String?
+        let expiry: Date?
     }
 
     private static let cloudCode = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
@@ -880,6 +880,7 @@ enum AntigravityUsage {
     /// An access token Lenotch refreshed itself, so one sign-in keeps working without agy.
     private static var refreshed: (token: String, expiry: Date, refreshToken: String)?
     private static var clientSecret: String?
+    private static var cachedAccounts: (accounts: [(service: String, account: String)], at: Date)?
 
     /// nil when there's no Antigravity sign-in on this Mac.
     private static func cliUsage() async throws -> ProviderUsage? {
@@ -906,29 +907,13 @@ enum AntigravityUsage {
     /// A fresh access token: agy's or the app's when still valid, otherwise refreshed here
     /// from their refresh token (which stays valid until that sign-in is revoked).
     private static func accessToken() async throws -> String? {
-        // agy keeps its sign-in with go-keyring, through /usr/bin/security, so reading it doesn't
-        // prompt; the app's standalone sign-in file has the same shape.
-        var stored: [String] = []
-        if let keyring = await UsageHTTP.run("/usr/bin/security",
-                                             ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]) {
-            let prefix = "go-keyring-base64:"
-            if !keyring.hasPrefix(prefix) {
-                stored.append(keyring)
-            } else if let data = Data(base64Encoded: String(keyring.dropFirst(prefix.count))),
-                      let text = String(data: data, encoding: .utf8) {
-                stored.append(text)
-            }
-        }
-        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/jetski-standalone-oauth-token")
-        if let text = try? String(contentsOf: file, encoding: .utf8) { stored.append(text) }
-        let signIns = stored.compactMap { try? JSONDecoder().decode(CLISignIn.self, from: Data($0.utf8)) }
-            .filter { !$0.token.access_token.isEmpty }
+        let signIns = await storedSignIns()
         guard !signIns.isEmpty else { return nil }
 
         let soon = Date().addingTimeInterval(60)
-        let expiry = { (signIn: CLISignIn) in signIn.token.expiry.flatMap(UsageHTTP.isoDate) ?? .distantFuture }
-        if let best = signIns.max(by: { expiry($0) < expiry($1) }), expiry(best) > soon { return best.token.access_token }
-        let refreshTokens = signIns.compactMap(\.token.refresh_token).filter { !$0.isEmpty }
+        let expiry = { (signIn: CLISignIn) in signIn.expiry ?? .distantFuture }
+        if let best = signIns.max(by: { expiry($0) < expiry($1) }), expiry(best) > soon { return best.accessToken }
+        let refreshTokens = signIns.compactMap(\.refreshToken).filter { !$0.isEmpty }
         if let refreshed, refreshed.expiry > soon, refreshTokens.contains(refreshed.refreshToken) { return refreshed.token }
 
         var problem = "Sign in to Antigravity again"
@@ -942,6 +927,119 @@ enum AntigravityUsage {
             }
         }
         throw UsageError.problem(problem)
+    }
+
+    /// Every Antigravity sign-in saved on this Mac. Where it's kept depends on the version of
+    /// agy and the app: the "gemini" keychain item (account "antigravity", or one per user in
+    /// newer versions), the app's sign-in file, or a file store when the keychain isn't usable.
+    /// All are read through /usr/bin/security or as plain files, so nothing prompts.
+    private static func storedSignIns() async -> [CLISignIn] {
+        var texts: [String] = []
+        for account in await keychainAccounts() {
+            if let secret = await UsageHTTP.run("/usr/bin/security",
+                                                ["find-generic-password", "-s", account.service, "-a", account.account, "-w"]) {
+                texts.append(secret)
+            }
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let folders = [home.appendingPathComponent(".gemini"),
+                       home.appendingPathComponent(".gemini/antigravity-cli"),
+                       home.appendingPathComponent(".gemini/antigravity-ide"),
+                       home.appendingPathComponent(".gemini/antigravity"),
+                       home.appendingPathComponent("Library/Application Support/Antigravity")]
+        for folder in folders {
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])) ?? []
+            for file in files {
+                let name = file.lastPathComponent.lowercased()
+                guard ["token", "auth", "cred", "secret", "oauth"].contains(where: name.contains),
+                      let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                      values.isRegularFile == true, (values.fileSize ?? 0) < 512 * 1024,
+                      let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                texts.append(text)
+            }
+        }
+        var signIns: [CLISignIn] = []
+        for text in texts { collectSignIns(fromText: text, into: &signIns, depth: 0) }
+        // The same sign-in can be saved in more than one place.
+        var seen = Set<String>()
+        return signIns.filter { seen.insert($0.accessToken + "|" + ($0.refreshToken ?? "")).inserted }
+    }
+
+    /// Keychain items that may hold an Antigravity sign-in: service "gemini" (any account) and
+    /// anything named after Antigravity. Only names are listed here; no secrets are read.
+    private static func keychainAccounts() async -> [(service: String, account: String)] {
+        // Listing the keychain takes a moment; sign-ins rarely move.
+        if let cached = cachedAccounts, cached.at.timeIntervalSinceNow > -600 { return cached.accounts }
+        var found: [(String, String)] = [("gemini", "antigravity")]
+        defer { cachedAccounts = (found, Date()) }
+        guard let dump = await UsageHTTP.run("/usr/bin/security", ["dump-keychain"]) else { return found }
+        var service: String?, account: String?
+        func flush() {
+            if let service, let account,
+               service == "gemini" || service.lowercased().contains("antigravity") || account.lowercased().contains("antigravity"),
+               !found.contains(where: { $0 == (service, account) }) {
+                found.append((service, account))
+            }
+            service = nil
+            account = nil
+        }
+        for line in dump.split(separator: "\n") {
+            if line.hasPrefix("keychain:") { flush(); continue }
+            if let value = keychainValue(line, key: "svce") { service = value }
+            if let value = keychainValue(line, key: "acct") { account = value }
+        }
+        flush()
+        return found
+    }
+
+    /// `    "svce"<blob>="gemini"` → gemini.
+    private static func keychainValue(_ line: Substring, key: String) -> String? {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        let prefix = "\"\(key)\"<blob>=\""
+        guard text.hasPrefix(prefix), text.hasSuffix("\"") else { return nil }
+        return String(text.dropFirst(prefix.count).dropLast())
+    }
+
+    /// Finds tokens in a saved value: JSON (any nesting), go-keyring's base64 form, or base64 JSON.
+    private static func collectSignIns(fromText text: String, into signIns: inout [CLISignIn], depth: Int) {
+        guard depth < 6 else { return }
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("go-keyring-base64:") { text = String(text.dropFirst("go-keyring-base64:".count)) }
+        if let object = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed]) {
+            collectSignIns(from: object, into: &signIns, depth: depth + 1)
+        } else if text.count > 16, let data = Data(base64Encoded: text), let decoded = String(data: data, encoding: .utf8) {
+            collectSignIns(fromText: decoded, into: &signIns, depth: depth + 1)
+        }
+    }
+
+    private static func collectSignIns(from object: Any, into signIns: inout [CLISignIn], depth: Int) {
+        guard depth < 8 else { return }
+        if let dictionary = object as? [String: Any] {
+            let access = (dictionary["access_token"] ?? dictionary["accessToken"]) as? String
+            let refresh = (dictionary["refresh_token"] ?? dictionary["refreshToken"]) as? String
+            if access?.isEmpty == false || refresh?.isEmpty == false {
+                let expiry = (dictionary["expiry"] ?? dictionary["expiry_date"] ?? dictionary["expiresAt"]).flatMap(parseExpiry)
+                // A refresh token alone still works: it's exchanged for an access token.
+                signIns.append(CLISignIn(accessToken: access ?? "", refreshToken: refresh, expiry: access?.isEmpty == false ? expiry : .distantPast))
+            }
+            for value in dictionary.values { collectSignIns(from: value, into: &signIns, depth: depth + 1) }
+        } else if let array = object as? [Any] {
+            for value in array { collectSignIns(from: value, into: &signIns, depth: depth + 1) }
+        } else if let string = object as? String, string.count > 20,
+                  string.hasPrefix("{") || string.hasPrefix("go-keyring") || !string.contains(" ") {
+            collectSignIns(fromText: string, into: &signIns, depth: depth + 1)
+        }
+    }
+
+    /// Go writes RFC 3339 with nanoseconds ("…T13:31:50.123456789+01:00"), which
+    /// ISO8601DateFormatter can't read; milliseconds since 1970 also occur.
+    private static func parseExpiry(_ value: Any) -> Date? {
+        if let number = JSONValue.number(value) { return Date(timeIntervalSince1970: number > 1e11 ? number / 1000 : number) }
+        guard var text = value as? String else { return nil }
+        if let dot = text.firstIndex(of: "."), let end = text[dot...].firstIndex(where: { !$0.isNumber && $0 != "." }) {
+            text.removeSubrange(dot..<end)
+        }
+        return ISO8601DateFormatter().date(from: text)
     }
 
     private static func refresh(_ refreshToken: String) async throws -> (String, TimeInterval) {

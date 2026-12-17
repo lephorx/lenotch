@@ -840,8 +840,9 @@ internal static class AntigravityUsage
             return lastReading;
         }
         if (lastReading != null) return lastReading;
-        if (!IsInstalled) throw UsageException.NotSetUp;
-        throw UsageException.Problem("Open Antigravity or agy to read its usage");
+        if (!IsInstalled && servers.Count == 0) throw UsageException.NotSetUp;
+        throw UsageException.Problem(servers.Count == 0 ? "No Antigravity sign-in found: sign in to agy or Antigravity"
+                                                        : "Antigravity is open but didn't share its usage");
     }
 
     private static bool IsInstalled =>
@@ -978,29 +979,12 @@ internal static class AntigravityUsage
     /// from their refresh token (which stays valid until that sign-in is revoked).
     private static async Task<string?> AccessToken()
     {
-        // agy keeps its sign-in with go-keyring (Credential Manager, "gemini:antigravity"); the
-        // app's standalone sign-in file has the same shape.
-        var stored = new List<string>();
-        if (Credentials.Read("gemini:antigravity") is { } keyring) stored.Add(keyring);
-        try { stored.Add(File.ReadAllText(UsageHttp.HomePath(".gemini", "jetski-standalone-oauth-token"))); }
-        catch (Exception) { }
-        var signIns = new List<(string Token, DateTime Expiry, string? RefreshToken)>();
-        foreach (var text in stored)
-        {
-            try
-            {
-                using var signInJson = JsonDocument.Parse(text);
-                var root = signInJson.RootElement;
-                if (root.At("token.access_token").AsString() is not { Length: > 0 } token) continue;
-                signIns.Add((token, root.At("token.expiry").AsDate() ?? DateTime.MaxValue, root.At("token.refresh_token").AsString()));
-            }
-            catch (JsonException) { }
-        }
+        var signIns = StoredSignIns();
         if (signIns.Count == 0) return null;
 
         var soon = DateTime.UtcNow.AddSeconds(60);
         var best = signIns.MaxBy(signIn => signIn.Expiry);
-        if (best.Expiry > soon) return best.Token;
+        if (best.Expiry > soon && best.Token.Length > 0) return best.Token;
         var refreshTokens = signIns.Select(signIn => signIn.RefreshToken).OfType<string>().Where(token => token.Length > 0).ToList();
         if (refreshed is { } cached && cached.Expiry > soon && refreshTokens.Contains(cached.RefreshToken)) return cached.Token;
 
@@ -1016,6 +1000,101 @@ internal static class AntigravityUsage
             catch (UsageException error) when (error.Message.Length > 0) { problem = error.Message; }
         }
         throw UsageException.Problem(problem);
+    }
+
+    /// Every Antigravity sign-in saved on this PC. Where it's kept depends on the version of agy
+    /// and the app: Credential Manager ("gemini:antigravity", or one per user in newer versions),
+    /// the app's sign-in file, or a file store when Credential Manager isn't usable.
+    private static List<(string Token, DateTime Expiry, string? RefreshToken)> StoredSignIns()
+    {
+        var texts = new List<string>();
+        texts.AddRange(Credentials.ReadAll("gemini:*"));
+        texts.AddRange(Credentials.ReadAll("*antigravity*"));
+        var folders = new[]
+        {
+            UsageHttp.HomePath(".gemini"), UsageHttp.HomePath(".gemini", "antigravity-cli"),
+            UsageHttp.HomePath(".gemini", "antigravity-ide"), UsageHttp.HomePath(".gemini", "antigravity"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Antigravity"),
+        };
+        foreach (var folder in folders)
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(folder))
+                {
+                    var name = Path.GetFileName(file).ToLowerInvariant();
+                    if (!new[] { "token", "auth", "cred", "secret", "oauth" }.Any(name.Contains)
+                        || new FileInfo(file).Length > 512 * 1024) continue;
+                    try { texts.Add(File.ReadAllText(file)); } catch (Exception) { }
+                }
+            }
+            catch (Exception) { }
+        }
+        var signIns = new List<(string, DateTime, string?)>();
+        foreach (var text in texts) CollectSignIns(text, signIns, 0);
+        return signIns.Distinct().ToList();
+    }
+
+    /// Finds tokens in a saved value: JSON (any nesting), go-keyring's base64 form, or base64 JSON.
+    private static void CollectSignIns(string text, List<(string, DateTime, string?)> signIns, int depth)
+    {
+        if (depth > 6) return;
+        text = text.Trim();
+        if (text.StartsWith("go-keyring-base64:", StringComparison.Ordinal)) text = text["go-keyring-base64:".Length..];
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            CollectSignIns(document.RootElement, signIns, depth + 1);
+            return;
+        }
+        catch (JsonException) { }
+        if (text.Length <= 16) return;
+        try { CollectSignIns(Encoding.UTF8.GetString(Convert.FromBase64String(text)), signIns, depth + 1); }
+        catch (FormatException) { }
+    }
+
+    private static void CollectSignIns(JsonElement element, List<(string, DateTime, string?)> signIns, int depth)
+    {
+        if (depth > 8) return;
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var access = (element.Get("access_token") ?? element.Get("accessToken")).AsString();
+                var refresh = (element.Get("refresh_token") ?? element.Get("refreshToken")).AsString();
+                if (!string.IsNullOrEmpty(access) || !string.IsNullOrEmpty(refresh))
+                {
+                    var expiry = ParseExpiry(element.Get("expiry") ?? element.Get("expiry_date") ?? element.Get("expiresAt"));
+                    // A refresh token alone still works: it's exchanged for an access token.
+                    signIns.Add((access ?? "", string.IsNullOrEmpty(access) ? DateTime.MinValue : expiry ?? DateTime.MaxValue, refresh));
+                }
+                foreach (var property in element.EnumerateObject()) CollectSignIns(property.Value, signIns, depth + 1);
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray()) CollectSignIns(item, signIns, depth + 1);
+                break;
+            case JsonValueKind.String when element.GetString() is { Length: > 20 } value
+                                           && (value.StartsWith('{') || value.StartsWith("go-keyring") || !value.Contains(' ')):
+                CollectSignIns(value, signIns, depth + 1);
+                break;
+        }
+    }
+
+    /// RFC 3339 (Go writes nanoseconds, which DateTime handles) or milliseconds since 1970.
+    private static DateTime? ParseExpiry(JsonElement? value)
+    {
+        if (value is null) return null;
+        if (value.AsNumber() is { } number)
+            return DateTimeOffset.FromUnixTimeMilliseconds((long)(number > 1e11 ? number : number * 1000)).UtcDateTime;
+        if (value.AsString() is not { } text) return null;
+        var dot = text.IndexOf('.');
+        if (dot > 0)
+        {
+            var end = dot + 1;
+            while (end < text.Length && char.IsDigit(text[end])) end++;
+            text = text[..dot] + text[end..];
+        }
+        return DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal, out var date) ? date.UtcDateTime : null;
     }
 
     private static async Task<(string, double)> Refresh(string refreshToken)
@@ -1159,6 +1238,29 @@ internal static class AntigravityUsage
 
         [DllImport("advapi32.dll")]
         private static extern void CredFree(IntPtr buffer);
+
+        [DllImport("advapi32.dll", EntryPoint = "CredEnumerateW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CredEnumerate(string filter, uint flags, out uint count, out IntPtr credentials);
+
+        /// The secrets of every generic credential whose target matches `filter` (e.g. "gemini:*").
+        public static List<string> ReadAll(string filter)
+        {
+            var found = new List<string>();
+            if (!OperatingSystem.IsWindows() || !CredEnumerate(filter, 0, out var count, out var list)) return found;
+            try
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    var credential = Marshal.PtrToStructure<Credential>(Marshal.ReadIntPtr(list, i * IntPtr.Size));
+                    if (credential.Type != 1 || credential.CredentialBlob == IntPtr.Zero || credential.CredentialBlobSize == 0) continue;
+                    var bytes = new byte[credential.CredentialBlobSize];
+                    Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
+                    found.Add(Encoding.UTF8.GetString(bytes));
+                }
+            }
+            finally { CredFree(list); }
+            return found;
+        }
 
         public static string? Read(string target)
         {
