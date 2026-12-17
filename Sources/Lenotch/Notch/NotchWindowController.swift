@@ -18,6 +18,8 @@ final class NotchWindowController {
     private var proximityTimer: Timer?
     /// One-shot monitors that restart the proximity checks on the next pointer move.
     private var wakeMonitors: [Any] = []
+    private var lastPointerLocation = NSPoint(x: -1, y: -1)
+    private var lastPointerMove: TimeInterval = 0
     private var pendingTransition: DispatchWorkItem?
     private var introEnd: DispatchWorkItem?
     /// Drag pasteboard change count at the last mouse down; a change while
@@ -194,6 +196,7 @@ final class NotchWindowController {
         guard wakeMonitors.isEmpty, moveMonitors.isEmpty else { return }
         let wake = { [weak self] in
             guard let self, !wakeMonitors.isEmpty else { return }
+            lastPointerMove = ProcessInfo.processInfo.systemUptime
             startProximityChecks()
             updateMoveMonitors()
         }
@@ -210,12 +213,23 @@ final class NotchWindowController {
     /// is open, a hover/close is pending, or the pointer is near the notch.
     private func updateMoveMonitors() {
         let wantedAnyway = model.state == .open || pendingTransition != nil
-        // Nothing changes while the pointer is still (the hover logic only ever followed moves).
-        let still = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
-        if still > 1, pendingTransition == nil { pauseProximityChecks() }
-        if !wantedAnyway, moveMonitors.isEmpty, still > 0.15 { return }
-        let near = model.geometry.rect(for: model.currentSize).insetBy(dx: -80, dy: -80).contains(NSEvent.mouseLocation)
+        let location = NSEvent.mouseLocation
+        let now = ProcessInfo.processInfo.systemUptime
+        // Stillness comes from the pointer's own position, not CGEventSource's idle time:
+        // that counter isn't reliable on every Mac, and when it read "idle" the checks
+        // never ran, so hovering stopped opening the notch (v2.18).
+        if location != lastPointerLocation {
+            lastPointerLocation = location
+            lastPointerMove = now
+        }
+        let near = model.geometry.rect(for: model.currentSize).insetBy(dx: -80, dy: -80).contains(location)
         let wanted = near || wantedAnyway
+        defer {
+            // Nothing changes while the pointer is still (the hover logic only ever followed
+            // moves). Decided after the monitors are updated: pausing while move monitors exist
+            // relies on them to restart the checks, so they must not be removed afterwards.
+            if now - lastPointerMove > 1, pendingTransition == nil { pauseProximityChecks() }
+        }
         if wanted, moveMonitors.isEmpty {
             if let global = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] event in
                 self?.pointerMoved(event.type)
@@ -239,6 +253,7 @@ final class NotchWindowController {
     }
 
     private func pointerMoved(_ type: NSEvent.EventType) {
+        lastPointerMove = ProcessInfo.processInfo.systemUptime
         if proximityTimer == nil { startProximityChecks() }
         handle(type)
     }
@@ -697,7 +712,7 @@ final class NotchWindowController {
                 }
             }
             let page = self.model.visiblePage.rawValue
-            let status = "state=\(self.model.state) intro=\(self.model.isShowingIntro) page=\(page)/\(self.model.pages.count) mirror=\(self.model.isMirrorVisible) camera=\(self.model.camera.status) keytap=\(self.mediaKeys.isRunning) network=\(String(describing: self.model.network)) privacy=\(self.model.privacy)\n"
+            let status = "state=\(self.model.state) intro=\(self.model.isShowingIntro) page=\(page)/\(self.model.pages.count) mirror=\(self.model.isMirrorVisible) camera=\(self.model.camera.status) keytap=\(self.mediaKeys.isRunning) network=\(String(describing: self.model.network)) privacy=\(self.model.privacy) proximity=\(self.proximityTimer != nil) move=\(self.moveMonitors.count) wake=\(self.wakeMonitors.count)\n"
             try? status.write(toFile: output, atomically: true, encoding: .utf8)
         }
     }
