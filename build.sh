@@ -10,11 +10,19 @@
 #   ARCHS="arm64 x86_64"      architectures (default: this Mac's)
 #   VERSION=2.1 BUILD=42      override the app's version and build number
 #   SIGN_IDENTITY="…"          signing identity (default: the Lenotch cert, else Apple Development, else ad-hoc)
+#   CHANNEL=nightly           build "Lenotch Nightly": its own bundle ID, name, icon and
+#                             update feed (the `nightly` release), installed next to Lenotch
 set -euo pipefail
 cd "$(dirname "$0")"
 
 CONFIG="${CONFIG:-release}"
-APP="build/Lenotch.app"
+CHANNEL="${CHANNEL:-stable}"
+if [ "$CHANNEL" = nightly ]; then
+  NAME="Lenotch Nightly"
+else
+  NAME="Lenotch"
+fi
+APP="build/$NAME.app"
 
 ARCH_FLAGS=()
 for arch in ${ARCHS:-}; do ARCH_FLAGS+=(--arch "$arch"); done
@@ -29,9 +37,24 @@ install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS
 cp Resources/Info.plist "$APP/Contents/"
 cp -R Vendor/MediaRemoteAdapter "$APP/Contents/Resources/"
 cp -R release-notes "$APP/Contents/Resources/"
-cp Resources/logo-white.png Resources/AppIcon.icns Resources/glyph-amp.svg Resources/glyph-deepseek.svg Resources/glyph-copilot.svg Resources/glyph-antigravity.svg "$APP/Contents/Resources/"
+cp Resources/logo-white.png Resources/glyph-amp.svg Resources/glyph-deepseek.svg Resources/glyph-copilot.svg Resources/glyph-antigravity.svg "$APP/Contents/Resources/"
 if [ "${1:-}" = dmg ]; then
   cp Resources/installer-background.png "$APP/Contents/Resources/"
+fi
+PLIST="$APP/Contents/Info.plist"
+if [ "$CHANNEL" = nightly ]; then
+  cp Resources/AppIcon-Nightly.icns "$APP/Contents/Resources/AppIcon.icns"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.lephorx.Lenotch.nightly" \
+    -c "Set :CFBundleName Lenotch Nightly" -c "Set :CFBundleDisplayName Lenotch Nightly" \
+    -c "Set :SUFeedURL https://github.com/lephorx/lenotch/releases/download/nightly/appcast.xml" \
+    -c "Add :LenotchChannel string nightly" "$PLIST"
+  # Nightly builds aren't releases: no What's New, and the version says which build it is.
+  if [ -n "${VERSION:-}" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
+  fi
+  unset VERSION
+else
+  cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 fi
 if [ -n "${VERSION:-}" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
@@ -64,7 +87,7 @@ echo "Signed with: ${IDENTITY:-ad-hoc}"
 
 echo "Built $APP"
 
-# Quit a running copy and wait for it to exit before relaunching.
+# Quit a running copy (either channel: only one can own the notch) and wait for it to exit.
 quit_running() {
   # LephorNotch is the app's old name.
   pkill -x Lenotch || true
@@ -79,9 +102,13 @@ case "${1:-}" in
     ;;
   install)
     quit_running
-    rm -rf /Applications/Lenotch.app /Applications/LephorNotch.app
+    if [ "$CHANNEL" = nightly ]; then
+      rm -rf "/Applications/$NAME.app"
+    else
+      rm -rf /Applications/Lenotch.app /Applications/LephorNotch.app
+    fi
     cp -R "$APP" /Applications/
-    open /Applications/Lenotch.app
+    open "/Applications/$NAME.app"
     echo "Installed to /Applications"
     ;;
   dmg)
@@ -89,20 +116,20 @@ case "${1:-}" in
       echo "create-dmg is required to package the installer (brew install create-dmg)" >&2
       exit 1
     fi
-    DMG="build/Lenotch.dmg"
+    if [ "$CHANNEL" = nightly ]; then DMG="build/Lenotch-Nightly.dmg"; else DMG="build/Lenotch.dmg"; fi
     STAGE="$(mktemp -d)"
     MOUNT="$(mktemp -d)"
     trap 'hdiutil detach "$MOUNT" -quiet 2>/dev/null || true; rm -rf "$STAGE" "$MOUNT"' EXIT
     cp -R "$APP" "$STAGE/"
     rm -f "$DMG"
     create-dmg \
-      --volname "Lenotch Installer" \
+      --volname "$NAME Installer" \
       --window-pos 160 120 \
       --window-size 600 340 \
       --text-size 14 \
       --icon-size 112 \
-      --icon "Lenotch.app" 155 165 \
-      --hide-extension "Lenotch.app" \
+      --icon "$NAME.app" 155 165 \
+      --hide-extension "$NAME.app" \
       --app-drop-link 445 165 \
       --skip-finalize \
       "$DMG" "$STAGE"
@@ -122,7 +149,7 @@ case "${1:-}" in
     done
     STYLED=0
     for attempt in 1 2 3 4 5; do
-      if osascript scripts/style_dmg.applescript "$(basename "$MOUNT")" "$MOUNT"; then
+      if osascript scripts/style_dmg.applescript "$(basename "$MOUNT")" "$MOUNT" "$NAME"; then
         STYLED=1
         break
       fi

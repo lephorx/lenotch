@@ -15,7 +15,7 @@ final class WindowPresenter {
             bringToFront(window)
             return
         }
-        let controller = NSHostingController(rootView: content())
+        let controller = NSHostingController(rootView: content().tint(Channel.accent))
         controller.sizingOptions = .preferredContentSize
         let window = NSWindow(contentViewController: controller)
         window.title = title

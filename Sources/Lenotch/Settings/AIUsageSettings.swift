@@ -191,7 +191,7 @@ private struct SourceRow: View {
                             .font(.system(size: 9, weight: .semibold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.2)))
+                            .background(Capsule().fill(Channel.accent.opacity(0.2)))
                     }
                 }
                 Text(subtitle ?? source.custom.map { $0.url.isEmpty ? "Custom endpoint" : $0.url }

@@ -72,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Channel.quitOtherChannel()
         settings.onAudioSourceChange = { [weak self] source in self?.media.setSource(source) }
         media.start()
         updateNotches()
@@ -156,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showSettings() {
-        windows.show(id: "settings", title: "Lenotch Settings", sidebar: true) {
+        windows.show(id: "settings", title: "\(Channel.appName) Settings", sidebar: true) {
             SettingsView(settings: settings, shelf: shelf, permissions: permissions,
                          updater: updater,
                          showOnboarding: { [weak self] in self?.showOnboarding() },
@@ -171,7 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func showOnboarding() {
         // Floating, so it stays in view while macOS permission prompts come and go.
-        windows.show(id: "onboarding", title: "Welcome to Lenotch", floating: true) {
+        windows.show(id: "onboarding", title: "Welcome to \(Channel.appName)", floating: true) {
             OnboardingView(settings: settings, permissions: permissions,
                            showAppearancePreview: { [weak self] in self?.notches.values.forEach { $0.showAppearancePreview() } },
                            hideAppearancePreview: { [weak self] in self?.notches.values.forEach { $0.hideAppearancePreview() } }) { [weak self] in

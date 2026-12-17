@@ -67,7 +67,7 @@ struct SelectableCard<Label: View>: View {
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.primary.opacity(isSelected ? 0.08 : 0.04)))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.1),
+                    .strokeBorder(isSelected ? Channel.accent : Color.primary.opacity(0.1),
                                   lineWidth: isSelected ? 2 : 1))
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }

@@ -16,14 +16,20 @@ else
 fi
 
 swiftc -parse-as-library -o "$TMP/make_icon" scripts/make_icon.swift
-"$TMP/make_icon" Resources/logo-white.png "$TMP/icon_1024.png"
 
-SET="$TMP/AppIcon.iconset"
-mkdir -p "$SET"
-for size in 16 32 128 256 512; do
-  sips -z $size $size "$TMP/icon_1024.png" --out "$SET/icon_${size}x${size}.png" >/dev/null
-  sips -z $((size * 2)) $((size * 2)) "$TMP/icon_1024.png" --out "$SET/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$SET" -o Resources/AppIcon.icns
-cp "$TMP/icon_1024.png" Resources/AppIcon.png
-echo "Wrote Resources/AppIcon.icns"
+# make_icns <name> [--nightly]: Resources/<name>.icns and <name>.png
+make_icns() {
+  local name="$1"; shift
+  "$TMP/make_icon" Resources/logo-white.png "$TMP/$name.png" "$@"
+  local set="$TMP/$name.iconset"
+  mkdir -p "$set"
+  for size in 16 32 128 256 512; do
+    sips -z $size $size "$TMP/$name.png" --out "$set/icon_${size}x${size}.png" >/dev/null
+    sips -z $((size * 2)) $((size * 2)) "$TMP/$name.png" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "Resources/$name.icns"
+  cp "$TMP/$name.png" "Resources/$name.png"
+  echo "Wrote Resources/$name.icns"
+}
+make_icns AppIcon
+make_icns AppIcon-Nightly --nightly
