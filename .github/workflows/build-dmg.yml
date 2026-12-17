@@ -11,7 +11,10 @@ jobs:
   dmg:
     runs-on: macos-26
     permissions:
-      contents: write  # to publish releases for version tags
+      contents: write  # to publish releases for version tags and the nightly build
+    env:
+      # Every push to dev publishes Lenotch Nightly (see the nightly steps below).
+      NIGHTLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -60,11 +63,17 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             export VERSION="${GITHUB_REF_NAME#v}"
           fi
+          if [ "$NIGHTLY" = true ]; then
+            # e.g. "2.18.1 Nightly 140": the last release, then this build's number.
+            LAST="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo v0)"
+            export CHANNEL=nightly VERSION="${LAST#v} Nightly $GITHUB_RUN_NUMBER"
+          fi
           ./build.sh dmg
-          codesign -dvv build/Lenotch.app 2>&1 | grep -E "Authority|Signature"
+          codesign -dvv build/*.app 2>&1 | grep -E "Authority|Signature"
 
       - name: Checksum
-        run: shasum -a 256 build/Lenotch.dmg > build/Lenotch.dmg.sha256
+        run: |
+          for dmg in build/*.dmg; do shasum -a 256 "$dmg" > "$dmg.sha256"; done
 
       - name: Release notes
         if: startsWith(github.ref, 'refs/tags/v')
@@ -82,14 +91,53 @@ jobs:
             --download-url-prefix "https://github.com/lephorx/lenotch/releases/download/${GITHUB_REF_NAME}/" \
             build
 
+      - name: Nightly notes and appcast
+        if: env.NIGHTLY == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          test -n "$SPARKLE_PRIVATE_KEY"
+          LAST="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          SPAN="${LAST:+$LAST..}HEAD"
+          {
+            echo "Built from \`dev\` at ${GITHUB_SHA::7}. Changes since ${LAST:-the start}:"
+            echo
+            git log --no-merges --pretty='- %s' "$SPAN" | head -40
+          } > build/nightly-notes.md
+          # Shown in Sparkle's update dialog.
+          python3 -c 'import html,sys; items="".join(f"<li>{html.escape(l[2:])}</li>" for l in open(sys.argv[1]) if l.startswith("- ")); open(sys.argv[2],"w").write(f"<ul>{items}</ul>")' \
+            build/nightly-notes.md build/Lenotch-Nightly.html
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/generate_appcast \
+            --ed-key-file - \
+            --embed-release-notes \
+            --download-url-prefix "https://github.com/lephorx/lenotch/releases/download/nightly/" \
+            build
+
       - uses: actions/upload-artifact@v6
         with:
           name: Lenotch
           path: |
-            build/Lenotch.dmg
-            build/Lenotch.dmg.sha256
+            build/*.dmg
+            build/*.dmg.sha256
             build/appcast.xml
           if-no-files-found: error
+
+      # One rolling pre-release, tagged `nightly`, that always holds the newest build. It's a
+      # pre-release, so releases/latest (the stable app's update feed) never points at it.
+      - name: Publish nightly
+        if: env.NIGHTLY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f nightly "$GITHUB_SHA"
+          git push -f origin refs/tags/nightly
+          if ! gh release view nightly >/dev/null 2>&1; then
+            gh release create nightly --prerelease --latest=false --title "Lenotch Nightly" \
+              --notes-file build/nightly-notes.md
+          fi
+          gh release edit nightly --prerelease --title "Lenotch Nightly" --notes-file build/nightly-notes.md
+          gh release upload nightly --clobber \
+            build/Lenotch-Nightly.dmg build/Lenotch-Nightly.dmg.sha256 build/appcast.xml
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')

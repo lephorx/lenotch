@@ -33,11 +33,13 @@ struct GlassIcon<S: Shape>: View {
     let shape: S
     let size: CGSize
     var highlight: Double = 0
+    /// Replaces the white highlight tint (Nightly's violet logo).
+    var tint: Color? = nil
 
     var body: some View {
         Color.clear
             .frame(width: size.width, height: size.height)
-            .notchGlass(true, in: shape, tint: highlight > 0 ? .white.opacity(highlight) : nil)
+            .notchGlass(true, in: shape, tint: tint ?? (highlight > 0 ? .white.opacity(highlight) : nil))
             .allowsHitTesting(false)
     }
 }
