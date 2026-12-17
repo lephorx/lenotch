@@ -8,7 +8,9 @@ final class WindowPresenter {
     private var closeObservers: [String: NSObjectProtocol] = [:]
 
     /// `floating` keeps the window above others, e.g. while permission prompts come and go.
-    func show<Content: View>(id: String, title: String, floating: Bool = false, content: () -> Content) {
+    /// `sidebar`: the content is a NavigationSplitView (Settings).
+    func show<Content: View>(id: String, title: String, floating: Bool = false, sidebar: Bool = false,
+                             content: () -> Content) {
         if let window = windows[id] {
             bringToFront(window)
             return
@@ -17,8 +19,12 @@ final class WindowPresenter {
         controller.sizingOptions = .preferredContentSize
         let window = NSWindow(contentViewController: controller)
         window.title = title
+        window.identifier = NSUserInterfaceItemIdentifier(id)
         window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
+        // A sidebar window shows each page's title in the page itself (centred over the
+        // whole window it would straddle the sidebar).
+        if sidebar { window.titleVisibility = .hidden }
         window.isReleasedWhenClosed = false
         window.center()
         if floating { window.level = .floating }
