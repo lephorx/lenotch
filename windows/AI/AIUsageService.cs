@@ -799,9 +799,9 @@ public static class DeepSeekUsage
 
 /// Google Antigravity: the app's local language server reports each model's remaining quota;
 /// its port and CSRF token come from the running process, so the app has to be open. Without
-/// it, the sign-in the Antigravity CLI (`agy`) keeps in Credential Manager reads the same
-/// quotas from Google's Cloud Code API while that token is fresh (agy refreshes it).
-/// Otherwise the last reading stays.
+/// it, the sign-in the Antigravity CLI (`agy`) or app keeps reads the same quotas from
+/// Google's Cloud Code API; Lenotch refreshes its token itself, so signing in once is
+/// enough. Otherwise the last reading stays.
 internal static class AntigravityUsage
 {
     private static ProviderUsage? lastReading;
@@ -950,33 +950,18 @@ internal static class AntigravityUsage
 
     private const string CloudCode = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
 
-    /// Null when there's no CLI sign-in on this PC.
+    /// Antigravity's OAuth client (the one its sign-ins are issued to).
+    private const string ClientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+    /// An access token Lenotch refreshed itself, so one sign-in keeps working without agy.
+    private static (string Token, DateTime Expiry, string RefreshToken)? refreshed;
+    private static string? clientSecret;
+
+    /// Null when there's no Antigravity sign-in on this PC.
     private static async Task<ProviderUsage?> CliUsage()
     {
-        // agy keeps it with go-keyring (Credential Manager, "gemini:antigravity"); the app's
-        // standalone sign-in file has the same shape. The freshest one counts.
-        var stored = new List<string>();
-        if (Credentials.Read("gemini:antigravity") is { } keyring) stored.Add(keyring);
-        try { stored.Add(File.ReadAllText(UsageHttp.HomePath(".gemini", "jetski-standalone-oauth-token"))); }
-        catch (Exception) { }
-        (string Token, DateTime Expiry)? best = null;
-        foreach (var text in stored)
-        {
-            try
-            {
-                using var signInJson = JsonDocument.Parse(text);
-                if (signInJson.RootElement.At("token.access_token").AsString() is not { Length: > 0 } token) continue;
-                var expiry = signInJson.RootElement.At("token.expiry").AsDate() ?? DateTime.MaxValue;
-                if (best == null || expiry > best.Value.Expiry) best = (token, expiry);
-            }
-            catch (JsonException) { }
-        }
-        if (best is not { } signIn) return null;
-        // Refreshing it here would need agy's OAuth client; agy refreshes it whenever it runs.
-        if (signIn.Expiry <= DateTime.UtcNow.AddSeconds(30)) throw UsageException.Problem("Run agy to refresh");
-
+        if (await AccessToken() is not { } token) return null;
         // Cloud Code only answers Antigravity's own clients.
-        var headers = new Dictionary<string, string> { ["User-Agent"] = "antigravity", ["Authorization"] = $"Bearer {signIn.Token}" };
+        var headers = new Dictionary<string, string> { ["User-Agent"] = "antigravity", ["Authorization"] = $"Bearer {token}" };
         using var assist = JsonDocument.Parse(await UsageHttp.Get(CloudCode + "loadCodeAssist", headers, HttpMethod.Post,
             "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\"}}"));
         var account = assist.RootElement;
@@ -987,6 +972,131 @@ internal static class AntigravityUsage
         var root = document.RootElement;
         if (root.Get("models") is not { ValueKind: JsonValueKind.Object } models) throw UsageException.Problem("Usage unavailable right now");
         return Reading(plan, CliQuotas(models, root));
+    }
+
+    /// A fresh access token: agy's or the app's when still valid, otherwise refreshed here
+    /// from their refresh token (which stays valid until that sign-in is revoked).
+    private static async Task<string?> AccessToken()
+    {
+        // agy keeps its sign-in with go-keyring (Credential Manager, "gemini:antigravity"); the
+        // app's standalone sign-in file has the same shape.
+        var stored = new List<string>();
+        if (Credentials.Read("gemini:antigravity") is { } keyring) stored.Add(keyring);
+        try { stored.Add(File.ReadAllText(UsageHttp.HomePath(".gemini", "jetski-standalone-oauth-token"))); }
+        catch (Exception) { }
+        var signIns = new List<(string Token, DateTime Expiry, string? RefreshToken)>();
+        foreach (var text in stored)
+        {
+            try
+            {
+                using var signInJson = JsonDocument.Parse(text);
+                var root = signInJson.RootElement;
+                if (root.At("token.access_token").AsString() is not { Length: > 0 } token) continue;
+                signIns.Add((token, root.At("token.expiry").AsDate() ?? DateTime.MaxValue, root.At("token.refresh_token").AsString()));
+            }
+            catch (JsonException) { }
+        }
+        if (signIns.Count == 0) return null;
+
+        var soon = DateTime.UtcNow.AddSeconds(60);
+        var best = signIns.MaxBy(signIn => signIn.Expiry);
+        if (best.Expiry > soon) return best.Token;
+        var refreshTokens = signIns.Select(signIn => signIn.RefreshToken).OfType<string>().Where(token => token.Length > 0).ToList();
+        if (refreshed is { } cached && cached.Expiry > soon && refreshTokens.Contains(cached.RefreshToken)) return cached.Token;
+
+        var problem = "Sign in to Antigravity again";
+        foreach (var refreshToken in refreshTokens)
+        {
+            try
+            {
+                var (token, lifetime) = await Refresh(refreshToken);
+                refreshed = (token, DateTime.UtcNow.AddSeconds(lifetime), refreshToken);
+                return token;
+            }
+            catch (UsageException error) when (error.Message.Length > 0) { problem = error.Message; }
+        }
+        throw UsageException.Problem(problem);
+    }
+
+    private static async Task<(string, double)> Refresh(string refreshToken)
+    {
+        if (await Secret() is not { } secret) throw UsageException.Problem("Run agy to refresh");
+        using var response = await Http.Client.PostAsync("https://oauth2.googleapis.com/token", new FormUrlEncodedContent(
+            new Dictionary<string, string>
+            {
+                ["client_id"] = ClientId, ["client_secret"] = secret,
+                ["refresh_token"] = refreshToken, ["grant_type"] = "refresh_token",
+            }));
+        if (response.StatusCode == HttpStatusCode.TooManyRequests) throw new UsageException(UsageException.Kind.RateLimited);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        if (!response.IsSuccessStatusCode || document.RootElement.Get("access_token").AsString() is not { } token)
+            throw UsageException.Problem("Sign in to Antigravity again");
+        return (token, document.RootElement.Get("expires_in").AsNumber() ?? 3600);
+    }
+
+    /// Antigravity's OAuth client secret (an installed-app secret, so not confidential) isn't
+    /// copied into Lenotch: it's read from the installed agy or Antigravity, once per launch.
+    /// Candidates are tried against the token endpoint; the binaries hold several.
+    private static async Task<string?> Secret()
+    {
+        if (clientSecret != null) return clientSecret;
+        var binaries = new List<string> { UsageHttp.HomePath(".local", "bin", "agy.exe") };
+        var app = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity");
+        try
+        {
+            if (Directory.Exists(app))
+                binaries.AddRange(Directory.EnumerateFiles(app, "language_server*.exe", SearchOption.AllDirectories));
+        }
+        catch (Exception) { }
+        foreach (var path in binaries)
+            foreach (var candidate in SecretCandidates(path))
+                if (await IsValidSecret(candidate)) return clientSecret = candidate;
+        return null;
+    }
+
+    /// "GOCSPX-" plus 28 URL-safe characters.
+    private static List<string> SecretCandidates(string path)
+    {
+        var found = new List<string>();
+        try
+        {
+            var data = File.ReadAllBytes(path);
+            var marker = Encoding.ASCII.GetBytes("GOCSPX-");
+            var span = data.AsSpan();
+            for (var start = 0; start < data.Length;)
+            {
+                var index = span[start..].IndexOf(marker);
+                if (index < 0) break;
+                index += start;
+                var end = index + marker.Length + 28;
+                if (end <= data.Length)
+                {
+                    var text = Encoding.ASCII.GetString(data, index, end - index);
+                    if (text[marker.Length..].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') && !found.Contains(text))
+                        found.Add(text);
+                }
+                start = index + marker.Length;
+            }
+        }
+        catch (Exception) { }
+        return found;
+    }
+
+    /// A wrong secret is "invalid_client"; a right one gets past that to the (bogus) grant.
+    private static async Task<bool> IsValidSecret(string secret)
+    {
+        try
+        {
+            using var response = await Http.Client.PostAsync("https://oauth2.googleapis.com/token", new FormUrlEncodedContent(
+                new Dictionary<string, string>
+                {
+                    ["client_id"] = ClientId, ["client_secret"] = secret,
+                    ["refresh_token"] = "x", ["grant_type"] = "refresh_token",
+                }));
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            return document.RootElement.Get("error").AsString() is { } error && error != "invalid_client";
+        }
+        catch (Exception) { return false; }
     }
 
     /// The agent's model picker (agentModelSorts) plus the Gemini tiers; every named model if
