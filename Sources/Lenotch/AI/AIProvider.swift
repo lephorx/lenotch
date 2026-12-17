@@ -35,7 +35,7 @@ enum AIProvider: String, Codable, CaseIterable, Identifiable {
         case .opencode: "~/.local/share/opencode/auth.json"
         case .amp: "~/.local/share/amp/secrets.json"
         case .deepseek: "Sign in or API key (add it here), or DEEPSEEK_API_KEY"
-        case .antigravity: "The Antigravity app, while it's open"
+        case .antigravity: "The Antigravity app while it's open, or the agy CLI's sign-in"
         }
     }
 

@@ -739,21 +739,16 @@ enum DeepSeekUsage {
 
 // MARK: - Antigravity
 
-/// Google Antigravity has no usage endpoint of its own to call with a stored sign-in; its
-/// local language server (started by the app) reports each model's remaining quota. The
-/// server's port and CSRF token come from the running process, so Antigravity has to be
-/// open; while it's closed the last reading stays.
+/// Google Antigravity: the app's local language server reports each model's remaining
+/// quota; its port and CSRF token come from the running process, so the app has to be
+/// open. Without it, the sign-in the Antigravity CLI (`agy`) keeps in the keychain reads
+/// the same quotas from Google's Cloud Code API while that token is fresh (agy refreshes
+/// it). Otherwise the last reading stays.
 enum AntigravityUsage {
     private static var lastReading: ProviderUsage?
 
     static func fetch() async throws -> ProviderUsage {
-        let servers = await runningServers()
-        guard !servers.isEmpty else {
-            if let lastReading { return lastReading }
-            guard isInstalled else { throw UsageError.notSetUp }
-            throw UsageError.problem("Open Antigravity to read its usage")
-        }
-        for server in servers {
+        for server in await runningServers() {
             for port in await listeningPorts(server.pid) {
                 guard let root = await userStatus(port: port, token: server.token) else { continue }
                 let reading = try usage(from: root)
@@ -761,7 +756,18 @@ enum AntigravityUsage {
                 return reading
             }
         }
-        throw UsageError.problem("Couldn't reach Antigravity")
+        do {
+            if let reading = try await cliUsage() {
+                lastReading = reading
+                return reading
+            }
+        } catch {
+            if let lastReading { return lastReading }
+            throw error
+        }
+        if let lastReading { return lastReading }
+        guard isInstalled else { throw UsageError.notSetUp }
+        throw UsageError.problem("Open Antigravity or agy to read its usage")
     }
 
     private static var isInstalled: Bool {
@@ -769,6 +775,7 @@ enum AntigravityUsage {
         return FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
             || FileManager.default.fileExists(atPath: home.appendingPathComponent("Applications/Antigravity.app").path)
             || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity").path)
+            || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity-cli").path)
     }
 
     /// Antigravity's language servers: their PIDs and the CSRF token from their arguments.
@@ -831,14 +838,19 @@ enum AntigravityUsage {
         let plan = (JSONValue.value(at: "planStatus.planInfo.planName", in: status)
             ?? JSONValue.value(at: "userTier.name", in: status)) as? String
         let models = JSONValue.value(at: "cascadeModelConfigData.clientModelConfigs", in: status) as? [[String: Any]] ?? []
-        // One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
-        // most used level counts.
+        return try reading(plan: plan, quotas: models.compactMap { model in
+            (model["quotaInfo"] as? [String: Any]).map { (model["label"] as? String ?? "Model", $0) }
+        })
+    }
+
+    /// One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
+    /// most used level counts.
+    private static func reading(plan: String?, quotas: [(label: String, quota: [String: Any])]) throws -> ProviderUsage {
         var rows: [String: (used: Double, resetsAt: Date?)] = [:]
-        for model in models {
-            guard let quota = model["quotaInfo"] as? [String: Any] else { continue }
+        for (label, quota) in quotas {
             // Protobuf JSON leaves out zero values: no fraction means nothing is left.
             let remaining = min(max(JSONValue.number(quota["remainingFraction"]) ?? 0, 0), 1)
-            let label = shortLabel(model["label"] as? String ?? "Model")
+            let label = shortLabel(label)
             if let row = rows[label], row.used >= 1 - remaining { continue }
             rows[label] = (1 - remaining, JSONValue.date(quota["resetTime"]))
         }
@@ -847,6 +859,83 @@ enum AntigravityUsage {
             .sorted { $0.value.used != $1.value.used ? $0.value.used > $1.value.used : $0.key < $1.key }
             .map { UsageWindow(id: $0.key, label: $0.key, used: $0.value.used, resetsAt: $0.value.resetsAt) }
         return .ok(plan: plan, windows: windows)
+    }
+
+    // MARK: CLI sign-in
+
+    private struct CLISignIn: Decodable {
+        struct Token: Decodable {
+            let access_token: String
+            let expiry: String?
+        }
+        let token: Token
+    }
+
+    private static let cloudCode = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
+    /// Cloud Code only answers Antigravity's own clients.
+    private static let cloudHeaders = ["User-Agent": "antigravity", "Content-Type": "application/json"]
+
+    /// nil when there's no CLI sign-in on this Mac.
+    private static func cliUsage() async throws -> ProviderUsage? {
+        // agy keeps it with go-keyring, through /usr/bin/security, so reading it doesn't prompt;
+        // the app's standalone sign-in file has the same shape. The freshest one counts.
+        var stored: [String] = []
+        if let keyring = await UsageHTTP.run("/usr/bin/security",
+                                             ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]) {
+            let prefix = "go-keyring-base64:"
+            if !keyring.hasPrefix(prefix) {
+                stored.append(keyring)
+            } else if let data = Data(base64Encoded: String(keyring.dropFirst(prefix.count))),
+                      let text = String(data: data, encoding: .utf8) {
+                stored.append(text)
+            }
+        }
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/jetski-standalone-oauth-token")
+        if let text = try? String(contentsOf: file, encoding: .utf8) { stored.append(text) }
+        let signIns = stored.compactMap { try? JSONDecoder().decode(CLISignIn.self, from: Data($0.utf8)) }
+            .filter { !$0.token.access_token.isEmpty }
+        let expiry = { (signIn: CLISignIn) in signIn.token.expiry.flatMap(UsageHTTP.isoDate) ?? .distantFuture }
+        guard let signIn = signIns.max(by: { expiry($0) < expiry($1) }) else { return nil }
+        // Refreshing it here would need agy's OAuth client; agy refreshes it whenever it runs.
+        if expiry(signIn) <= Date().addingTimeInterval(30) { throw UsageError.problem("Run agy to refresh") }
+        var headers = cloudHeaders
+        headers["Authorization"] = "Bearer \(signIn.token.access_token)"
+
+        let assist = try await UsageHTTP.get(URL(string: cloudCode + "loadCodeAssist")!, headers: headers, method: "POST",
+                                             body: Data(#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#.utf8))
+        let account = JSONValue.object(assist) ?? [:]
+        let project = (account["cloudaicompanionProject"] as? String)
+            ?? JSONValue.value(at: "cloudaicompanionProject.id", in: account) as? String
+        let plan = (JSONValue.value(at: "paidTier.name", in: account) ?? JSONValue.value(at: "currentTier.name", in: account)) as? String
+        let body = (try? JSONSerialization.data(withJSONObject: project.map { ["project": $0] } ?? [:])) ?? Data("{}".utf8)
+        let data = try await UsageHTTP.get(URL(string: cloudCode + "fetchAvailableModels")!, headers: headers,
+                                           method: "POST", body: body)
+        guard let root = JSONValue.object(data), let models = root["models"] as? [String: [String: Any]] else {
+            throw UsageError.problem("Usage unavailable right now")
+        }
+        return try reading(plan: plan, quotas: cliQuotas(models: models, root: root))
+    }
+
+    /// The agent's model picker (agentModelSorts) plus the Gemini tiers; every named model if
+    /// the picker isn't listed. Image, tab-completion and internal models are left out.
+    private static func cliQuotas(models: [String: [String: Any]], root: [String: Any]) -> [(label: String, quota: [String: Any])] {
+        let sorts = root["agentModelSorts"] as? [[String: Any]] ?? []
+        var ids = sorts.flatMap { ($0["groups"] as? [[String: Any]] ?? []).flatMap { $0["modelIds"] as? [String] ?? [] } }
+        var labels: [String: String] = [:]
+        let tiers = root["tieredModelIds"] as? [String: [String]] ?? [:]
+        let pro = tiers["pro"]?.first, flash = tiers["flash"]?.first
+        if let pro { labels[pro] = flash == pro ? "Gemini" : "Gemini Pro"; ids.append(pro) }
+        if let flash, flash != pro { labels[flash] = "Gemini Flash"; ids.append(flash) }
+        if sorts.isEmpty {
+            let images = Set(root["imageGenerationModelIds"] as? [String] ?? [])
+            ids += models.keys.filter { models[$0]?["displayName"] is String && !images.contains($0) }.sorted()
+        }
+        var seen = Set<String>()
+        return ids.compactMap { id in
+            guard seen.insert(id).inserted, let model = models[id], let quota = model["quotaInfo"] as? [String: Any],
+                  let label = labels[id] ?? model["displayName"] as? String else { return nil }
+            return (label, quota)
+        }
     }
 
     /// "Gemini 3 Pro (High)" → "Gemini 3 Pro".
