@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import Sparkle
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -12,7 +13,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let battery = BatteryMonitor()
     private lazy var shelf = ShelfStore(settings: settings)
     private let visualizer = AudioVisualizer()
-    private var visualizerTimer: Timer?
     private let hotKeys = HotKeyCenter()
     /// Starting the audio tap is what makes macOS ask for audio recording; the
     /// visualizer timer stops it again right away if nothing is playing.
@@ -89,9 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.onShortcutsChange = { [weak self] in self?.registerShortcuts() }
 
         // Tap system audio only while music plays and the visualizer is on.
-        visualizerTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.updateVisualizer()
-        }
+        // Follows the play state and the setting as they change, instead of checking every second.
         updateVisualizer()
 
         let hadCompletedOnboarding = settings.hasCompletedOnboarding
@@ -145,7 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateVisualizer() {
-        let shouldRun = settings.realAudioVisualizer && media.isPlaying
+        let shouldRun = withObservationTracking {
+            settings.realAudioVisualizer && media.isPlaying
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { self?.updateVisualizer() }
+        }
         if shouldRun, !visualizer.isRunning {
             visualizer.start()
         } else if !shouldRun, visualizer.isRunning {

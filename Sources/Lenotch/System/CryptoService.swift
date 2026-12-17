@@ -49,6 +49,7 @@ final class CryptoService {
     init(settings: AppSettings) {
         self.settings = settings
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
+        timer?.tolerance = 10
         refresh()
     }
 

@@ -179,17 +179,43 @@ final class SystemIndicators {
         return ids.prefix(Int(count)).first { CGDisplayIsBuiltin($0) != 0 } ?? CGMainDisplayID()
     }
 
-    /// macOS has no brightness-change notification for apps, so it's read 5× a second
-    /// (a cheap call) only while the brightness indicator is on.
+    private typealias RegisterBrightness = @convention(c) (CGDirectDisplayID, UnsafeRawPointer?, CFNotificationCallback) -> Int32
+    /// DisplayServices posts every brightness change (keys, Control Center, auto-brightness).
+    private static let registerBrightness: RegisterBrightness? = {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+              let symbol = dlsym(handle, "DisplayServicesRegisterForBrightnessChangeNotifications") else { return nil }
+        return unsafeBitCast(symbol, to: RegisterBrightness.self)
+    }()
+    /// The C callback carries no context, and there's no unregister: registered once per
+    /// display, it forwards to whichever instances are watching.
+    private static let brightnessWatchers = NSHashTable<SystemIndicators>.weakObjects()
+    private static var registeredDisplays = Set<CGDirectDisplayID>()
+
+    /// Follows DisplayServices' change notifications; where they aren't available the
+    /// brightness is read 5× a second, only while the brightness indicator is on.
     private func startBrightness() {
         guard brightnessTimer == nil, Self.getBrightness != nil else { return }
         lastBrightness = readBrightness()
+        if let register = Self.registerBrightness {
+            let display = display
+            if !Self.registeredDisplays.contains(display), register(display, nil, { _, _, _, _, _ in
+                DispatchQueue.main.async { SystemIndicators.brightnessWatchers.allObjects.forEach { $0.brightnessTick() } }
+            }) == 0 {
+                Self.registeredDisplays.insert(display)
+            }
+            if Self.registeredDisplays.contains(display) {
+                Self.brightnessWatchers.add(self)
+                return
+            }
+        }
         brightnessTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             self?.brightnessTick()
         }
+        brightnessTimer?.tolerance = 0.05
     }
 
     private func stopBrightness() {
+        Self.brightnessWatchers.remove(self)
         brightnessTimer?.invalidate()
         brightnessTimer = nil
     }

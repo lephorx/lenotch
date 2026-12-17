@@ -29,7 +29,12 @@ enum NotchPage: Int, CaseIterable, Identifiable {
 final class NotchViewModel {
     enum State { case closed, open }
 
-    var state: State = .closed
+    var state: State = .closed {
+        didSet {
+            guard state != oldValue else { return }
+            media.setLiveUpdates(state == .open, for: self)
+        }
+    }
     /// The first-launch intro is playing (the notch ignores the pointer meanwhile).
     var isShowingIntro = false
     /// A fresh identity resets IntroView's animation state on every replay.
