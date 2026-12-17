@@ -9,12 +9,14 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case music, calendar, weather, shelf, timer, camera, aiUsage
     case volumeBrightness, micCamera, network, crypto
     case permissions
+    case patchNotes
 
     enum Group: String, CaseIterable {
         case notch = "Notch"
         case features = "Features"
         case besideNotch = "Beside the Notch"
         case privacy = "Privacy"
+        case lenotch = "Lenotch"
     }
 
     var id: String { rawValue }
@@ -25,6 +27,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .music, .calendar, .weather, .shelf, .timer, .camera, .aiUsage: .features
         case .volumeBrightness, .micCamera, .network, .crypto: .besideNotch
         case .permissions: .privacy
+        case .patchNotes: .lenotch
         }
     }
 
@@ -44,6 +47,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: "Network"
         case .crypto: "Crypto"
         case .permissions: "Permissions"
+        case .patchNotes: "Patch Notes"
         }
     }
 
@@ -63,6 +67,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: "arrow.up.arrow.down"
         case .crypto: "bitcoinsign"
         case .permissions: "hand.raised.fill"
+        case .patchNotes: "doc.text.fill"
         }
     }
 
@@ -83,6 +88,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: .mint
         case .crypto: .yellow
         case .permissions: .green
+        case .patchNotes: .gray
         }
     }
 
@@ -109,6 +115,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .network: ["network", "download", "upload", "speed", "internet", "wifi", "transfer"]
         case .crypto: ["crypto", "bitcoin", "ethereum", "price", "coin", "ticker", "btc", "eth", "stocks"]
         case .permissions: ["permission", "privacy", "allow", "access", "security"]
+        case .patchNotes: ["patch notes", "release notes", "changelog", "what's new", "version", "changes", "update"]
         }
     }
 
@@ -167,8 +174,18 @@ struct SettingsView: View {
             }
             .navigationSplitViewColumnWidth(200)
         } detail: {
-            detail
-                .navigationTitle(section?.title ?? "Settings")
+            VStack(spacing: 0) {
+                // The page's title, level with the window's traffic lights.
+                Text(section?.title ?? "Settings")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .frame(height: 52)
+                Divider()
+                detail
+            }
+            .ignoresSafeArea(.container, edges: .top)
+            .navigationTitle(section?.title ?? "Settings")
                 // Switches reflect real permission status, e.g. after returning from System Settings.
                 .onAppear(perform: permissions.refresh)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -214,6 +231,8 @@ struct SettingsView: View {
             NetworkSettings(settings: settings)
         case .crypto:
             CryptoSettings(settings: settings)
+        case .patchNotes:
+            PatchNotesSettings()
         case .permissions:
             Form {
                 Section {
