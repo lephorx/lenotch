@@ -79,7 +79,7 @@ extension ProviderUsage {
         return []
     }
 
-    var headline: UsageWindow? { windows.first }
+    var headline: UsageWindow? { windows.first(where: \.isHeadline) ?? windows.first }
 }
 
 /// codenotch's bands: green, then yellow from 50%, then orange-red from 70%.
