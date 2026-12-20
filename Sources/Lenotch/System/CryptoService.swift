@@ -53,6 +53,10 @@ final class CryptoService {
         refresh()
     }
 
+    deinit {
+        timer?.invalidate()
+    }
+
     /// Fetches when the coins or currency changed, or the prices are over a minute old.
     func refresh() {
         guard settings.showCrypto, !settings.cryptoCoins.isEmpty else { return }
