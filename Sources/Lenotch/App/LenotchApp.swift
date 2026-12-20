@@ -9,8 +9,8 @@ struct LenotchApp: App {
             MenuContent(settings: appDelegate.settings, showSettings: appDelegate.showSettings,
                         checkForUpdates: appDelegate.checkForUpdates)
         } label: {
-            Image(nsImage: LogoShape.menuBarImage())
-                .accessibilityLabel("Lenotch")
+            Image(nsImage: LogoShape.menuBarImage(nightly: Channel.isNightly))
+                .accessibilityLabel(Channel.appName)
         }
     }
 }
@@ -28,7 +28,7 @@ private struct MenuContent: View {
         Button("Check for Updates…", action: checkForUpdates)
         Divider()
         Button("Hide Menu Bar Icon") { settings.showMenuBarIcon = false }
-        Button("Quit Lenotch") { NSApp.terminate(nil) }
+        Button("Quit \(Channel.appName)") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
 }

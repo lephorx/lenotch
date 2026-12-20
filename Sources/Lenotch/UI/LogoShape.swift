@@ -44,11 +44,18 @@ struct AppLogo: View {
         let size = CGSize(width: height * LogoShape.aspectRatio, height: height)
         Group {
             if glass {
-                GlassIcon(shape: LogoShape(), size: size, highlight: highlight)
+                GlassIcon(shape: LogoShape(), size: size, highlight: highlight,
+                          tint: Channel.isNightly ? Channel.violet.opacity(0.35 + highlight) : nil)
             } else if let image = Self.image {
                 // The white logo's grey facets keep their shading when multiplied by a colour.
-                Image(nsImage: image).resizable()
-                    .colorMultiply(color ?? .white)
+                if color == nil && Channel.isNightly {
+                    Image(nsImage: image).resizable()
+                        .overlay { Rectangle().fill(Channel.nightGradient).blendMode(.multiply) }
+                        .mask(Image(nsImage: image).resizable())
+                } else {
+                    Image(nsImage: image).resizable()
+                        .colorMultiply(color ?? .white)
+                }
             } else {
                 Image(systemName: "music.note").resizable().aspectRatio(contentMode: .fit)
             }
@@ -59,11 +66,25 @@ struct AppLogo: View {
 
 extension LogoShape {
     /// The logo as a template image for the menu bar (tinted by macOS).
-    static func menuBarImage(height: CGFloat = 15) -> NSImage {
-        let size = NSSize(width: (height * aspectRatio).rounded(.up), height: height)
-        let image = NSImage(size: size, flipped: true) { rect in
+    /// Nightly adds a small four-point star at the top right.
+    static func menuBarImage(height: CGFloat = 15, nightly: Bool = false) -> NSImage {
+        let logoWidth = (height * aspectRatio).rounded(.up)
+        let size = NSSize(width: logoWidth + (nightly ? 5 : 0), height: height)
+        let image = NSImage(size: size, flipped: true) { _ in
             NSColor.black.setFill()
-            NSBezierPath(cgPath: LogoShape().path(in: rect).cgPath).fill()
+            let logo = CGRect(x: 0, y: 0, width: height * aspectRatio, height: height)
+            NSBezierPath(cgPath: LogoShape().path(in: logo).cgPath).fill()
+            if nightly {
+                // Sparkle: a star with concave sides, centred above the L's foot.
+                let c = CGPoint(x: size.width - 3, y: 3), r: CGFloat = 3, k: CGFloat = 0.9
+                let star = NSBezierPath()
+                star.move(to: CGPoint(x: c.x, y: c.y - r))
+                star.curve(to: CGPoint(x: c.x + r, y: c.y), controlPoint1: CGPoint(x: c.x + r * (1 - k), y: c.y - r * (1 - k)), controlPoint2: CGPoint(x: c.x + r * (1 - k), y: c.y - r * (1 - k)))
+                star.curve(to: CGPoint(x: c.x, y: c.y + r), controlPoint1: CGPoint(x: c.x + r * (1 - k), y: c.y + r * (1 - k)), controlPoint2: CGPoint(x: c.x + r * (1 - k), y: c.y + r * (1 - k)))
+                star.curve(to: CGPoint(x: c.x - r, y: c.y), controlPoint1: CGPoint(x: c.x - r * (1 - k), y: c.y + r * (1 - k)), controlPoint2: CGPoint(x: c.x - r * (1 - k), y: c.y + r * (1 - k)))
+                star.curve(to: CGPoint(x: c.x, y: c.y - r), controlPoint1: CGPoint(x: c.x - r * (1 - k), y: c.y - r * (1 - k)), controlPoint2: CGPoint(x: c.x - r * (1 - k), y: c.y - r * (1 - k)))
+                star.fill()
+            }
             return true
         }
         image.isTemplate = true

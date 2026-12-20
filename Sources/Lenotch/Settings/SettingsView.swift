@@ -97,7 +97,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .general: ["open", "hover", "click", "delay", "shortcut", "keyboard", "menu bar", "icon", "login",
                         "startup", "update", "welcome", "intro", "peek", "what's new", "release notes", "changelog",
-                        "help", "swipe", "version", "about"]
+                        "help", "swipe", "version", "about", "nightly", "beta", "dev", "channel"]
         case .look: ["style", "black", "glass", "liquid", "opacity", "transparent", "colour", "color", "gradient",
                      "fade", "battery", "percentage", "look", "appearance", "theme"]
         case .music: ["music", "song", "player", "spotify", "apple music", "youtube", "source", "shuffle", "repeat",
@@ -310,10 +310,31 @@ private struct GeneralSettings: View {
                     Button("Check Now…") { updater.checkForUpdates() }
                 }
             }
+            Section {
+                if Channel.isNightly {
+                    LabeledContent("Channel") { NightlyBadge() }
+                    LabeledContent("Stable version") {
+                        Button("Get Lenotch…") { NSWorkspace.shared.open(Channel.stablePage) }
+                    }
+                } else {
+                    LabeledContent("Lenotch Nightly") {
+                        Button("Get Nightly…") { NSWorkspace.shared.open(Channel.nightlyPage) }
+                    }
+                }
+            } header: {
+                Text("Nightly")
+            } footer: {
+                Text(Channel.isNightly
+                     ? "You're on Nightly: a new build with every change, before it's released. It has its own settings and permissions, and updates itself from the nightly builds. Opening Lenotch quits Nightly, and the other way round."
+                     : "Try new features before they're released. Nightly is a separate app with its own settings and permissions, built from every change and updated automatically. Opening one quits the other.")
+            }
             Section("Help") {
                 LabeledContent("Version") {
-                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
-                        .textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
+                            .textSelection(.enabled)
+                        if Channel.isNightly { NightlyBadge(size: 10) }
+                    }
                 }
                 LabeledContent("What's new in this version") {
                     Button("Show…", action: showWhatsNew)
