@@ -14,6 +14,8 @@ struct UsageWindow: Identifiable, Equatable {
     var amount: String? = nil
     /// Extra line in the hover bubble for an amount (e.g. "$2.00 granted").
     var detail: String? = nil
+    /// Shown in the ring instead of the first window.
+    var isHeadline = false
 }
 
 enum ProviderUsage: Equatable {
@@ -115,24 +117,92 @@ enum UsageHTTP {
         }
     }
 
-    /// Runs a command-line tool and returns its standard output.
-    static func run(_ path: String, _ arguments: [String]) async -> String? {
+    /// Runs a command-line tool and returns its standard output. A tool that's still running
+    /// after `timeout` seconds is stopped and counts as failed.
+    static func run(_ path: String, _ arguments: [String], timeout: TimeInterval? = nil) async -> String? {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: path)
-                process.arguments = arguments
-                let output = Pipe()
-                process.standardOutput = output
-                process.standardError = FileHandle.nullDevice
-                do { try process.run() } catch { return continuation.resume(returning: nil) }
-                // Read while it runs: a full pipe would block a tool with a lot to say (e.g. ps).
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                continuation.resume(returning: process.terminationStatus == 0
-                    ? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    : nil)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = arguments
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            process.standardInput = FileHandle.nullDevice
+            let state = RunState(continuation, process: process)
+            let reader = output.fileHandleForReading
+            // Read while it runs: a full pipe would block a tool with a lot to say (e.g. ps).
+            reader.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty { handle.readabilityHandler = nil }
+                state.read(chunk)
             }
+            process.terminationHandler = { state.exited($0.terminationStatus) }
+            do { try process.run() } catch {
+                reader.readabilityHandler = nil
+                state.fail()
+                return
+            }
+            guard let timeout else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                guard state.fail() else { return }
+                // Stop reading as well: a child the tool started can keep the pipe open.
+                reader.readabilityHandler = nil
+                guard process.isRunning else { return }
+                process.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
+            }
+        }
+    }
+
+    /// One run's output so far. It answers once: when the tool has exited and closed its
+    /// output, or with nil when it failed or the timeout came first.
+    private final class RunState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<String?, Never>?
+        /// Kept until the run ends, so its handlers stay alive.
+        private var process: Process?
+        private var data = Data()
+        private var closed = false
+        private var status: Int32?
+
+        init(_ continuation: CheckedContinuation<String?, Never>, process: Process) {
+            self.continuation = continuation
+            self.process = process
+        }
+
+        func read(_ chunk: Data) {
+            lock.lock()
+            if chunk.isEmpty { closed = true } else { data.append(chunk) }
+            finishIfDone()
+        }
+
+        func exited(_ status: Int32) {
+            lock.lock()
+            self.status = status
+            finishIfDone()
+        }
+
+        /// Answers nil; false when the run had already answered.
+        @discardableResult func fail() -> Bool {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            process = nil
+            lock.unlock()
+            pending?.resume(returning: nil)
+            return pending != nil
+        }
+
+        /// Called with the lock held; releases it.
+        private func finishIfDone() {
+            guard closed, let status, let pending = continuation else { return lock.unlock() }
+            continuation = nil
+            process = nil
+            let text = status == 0 ? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            lock.unlock()
+            pending.resume(returning: text)
         }
     }
 
@@ -739,20 +809,26 @@ enum DeepSeekUsage {
 
 // MARK: - Antigravity
 
-/// Google Antigravity: the app's local language server reports each model's remaining
-/// quota; its port and CSRF token come from the running process, so the app has to be
-/// open. Without it, the sign-in the Antigravity CLI (`agy`) or app keeps reads the same
-/// quotas from Google's Cloud Code API; Lenotch refreshes its token itself, so signing in
-/// once is enough. Otherwise the last reading stays.
+/// Google Antigravity: models share a 5-hour and a weekly limit per group (Gemini models,
+/// Claude and GPT models). `agy usage` reports them with the CLI's own sign-in; without agy,
+/// the app's local language server does (its port and CSRF token come from the running
+/// process), and otherwise Google's Cloud Code API with the sign-in agy or the app keeps.
+/// Lenotch refreshes that token itself, so signing in once is enough. Otherwise the last
+/// reading stays.
 enum AntigravityUsage {
     private static var lastReading: ProviderUsage?
 
     static func fetch() async throws -> ProviderUsage {
+        if let reading = await agyUsage() {
+            lastReading = reading
+            return reading
+        }
         let servers = await runningServers()
+        // Unresponsive ports mustn't hold up the cloud fallback for long.
+        let deadline = Date().addingTimeInterval(15)
         for server in servers {
             for port in await listeningPorts(server.pid) {
-                guard let root = await userStatus(port: port, token: server.token) else { continue }
-                let reading = try usage(from: root)
+                guard let reading = await quotaSummary(port: port, token: server.token, deadline: deadline) else { continue }
                 lastReading = reading
                 return reading
             }
@@ -774,10 +850,25 @@ enum AntigravityUsage {
 
     private static var isInstalled: Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
+        return agyPath != nil
+            || FileManager.default.fileExists(atPath: "/Applications/Antigravity.app")
             || FileManager.default.fileExists(atPath: home.appendingPathComponent("Applications/Antigravity.app").path)
             || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity").path)
             || FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity-cli").path)
+    }
+
+    /// Apps don't get the shell's PATH, so agy is looked for where its installer puts it.
+    private static var agyPath: String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return ["\(home)/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// `agy usage --json`; nil when agy isn't installed, signed out or didn't answer.
+    private static func agyUsage() async -> ProviderUsage? {
+        guard let agyPath, let output = await UsageHTTP.run(agyPath, ["usage", "--json"], timeout: 20),
+              let root = JSONValue.object(Data(output.utf8)), root["status"] as? String == "SUCCESS" else { return nil }
+        return try? reading(fromSummary: root)
     }
 
     /// Antigravity's language servers: their PIDs and the CSRF token from their arguments.
@@ -815,52 +906,107 @@ enum AntigravityUsage {
     }
 
     /// The server speaks Connect over HTTPS with a self-signed certificate (plain HTTP on some ports).
-    private static func userStatus(port: Int, token: String) async -> [String: Any]? {
+    private static func quotaSummary(port: Int, token: String, deadline: Date) async -> ProviderUsage? {
         for scheme in ["https", "http"] {
-            guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus")
-            else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 5)
-            request.httpMethod = "POST"
-            request.httpBody = Data(#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#.utf8)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-            request.setValue(token, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-            let session = URLSession(configuration: .ephemeral, delegate: LocalhostTrust(), delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
-            guard let (data, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let root = JSONValue.object(data), root["userStatus"] != nil else { continue }
-            return root
+            for method in ["GetUserQuotaSummary", "RetrieveUserQuotaSummary"] {
+                let left = deadline.timeIntervalSinceNow
+                guard left > 0 else { return nil }
+                guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/\(method)")
+                else { continue }
+                var request = URLRequest(url: url, timeoutInterval: min(5, left))
+                request.httpMethod = "POST"
+                request.httpBody = Data("{}".utf8)
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+                request.setValue(token, forHTTPHeaderField: "X-Codeium-Csrf-Token")
+                let configuration = URLSessionConfiguration.ephemeral
+                // The request's timeout only counts silence; this bounds the whole answer.
+                configuration.timeoutIntervalForResource = min(5, left)
+                let session = URLSession(configuration: configuration, delegate: LocalhostTrust(), delegateQueue: nil)
+                defer { session.finishTasksAndInvalidate() }
+                guard let (data, response) = try? await session.data(for: request),
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let root = JSONValue.object(data), let reading = try? reading(fromSummary: root) else { continue }
+                return reading
+            }
         }
         return nil
     }
 
-    private static func usage(from root: [String: Any]) throws -> ProviderUsage {
-        let status = root["userStatus"] as? [String: Any] ?? [:]
-        let plan = (JSONValue.value(at: "planStatus.planInfo.planName", in: status)
-            ?? JSONValue.value(at: "userTier.name", in: status)) as? String
-        let models = JSONValue.value(at: "cascadeModelConfigData.clientModelConfigs", in: status) as? [[String: Any]] ?? []
-        return try reading(plan: plan, quotas: models.compactMap { model in
-            (model["quotaInfo"] as? [String: Any]).map { (model["label"] as? String ?? "Model", $0) }
-        })
+    /// One row per group and window, e.g. "Gemini Models · 5-hour", in the order the
+    /// groups come, the 5-hour limit before the weekly one. agy writes snake_case, the
+    /// servers protobuf JSON; the groups can sit a few levels down ("command.data",
+    /// "summary.response").
+    private static func reading(fromSummary root: [String: Any]) throws -> ProviderUsage {
+        guard let groups = quotaGroups(in: root) else { throw UsageError.problem("No quotas reported") }
+        var windows: [UsageWindow] = []
+        for group in groups {
+            let name = (group["displayName"] ?? group["display_name"] ?? group["name"]) as? String ?? "Models"
+            // Element by element: one malformed entry mustn't drop the group's other limits.
+            let buckets = (group["buckets"] as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+                .filter { $0["disabled"] as? Bool != true }
+                .map { (bucket: $0, window: windowLabel($0)) }
+                .sorted { order($0.window) < order($1.window) }
+            for (bucket, window) in buckets {
+                let bucketID = (bucket["bucketId"] ?? bucket["bucket_id"] ?? bucket["id"]) as? String
+                // Not a quota bucket: it names neither itself nor its window.
+                guard bucketID != nil || bucket["window"] is String else { continue }
+                // A limit that can't be read would leave a lower one in the ring; try another source.
+                guard let remaining = remainingFraction(bucket) else { throw UsageError.problem("Unreadable quota") }
+                let id = bucketID ?? "\(name)-\(window)"
+                // An untouched window's reset time moves with every reading; it means nothing yet.
+                let resetsAt = remaining < 1 ? JSONValue.date(bucket["resetTime"] ?? bucket["reset_time"]) : nil
+                windows.append(UsageWindow(id: id, label: "\(name) · \(window)", used: 1 - remaining, resetsAt: resetsAt))
+            }
+        }
+        guard !windows.isEmpty else { throw UsageError.problem("No quotas reported") }
+        // The ring shows the limit closest to running out, whichever group or window it is.
+        if let most = windows.indices.max(by: { windows[$0].used < windows[$1].used || (windows[$0].used == windows[$1].used && $0 > $1) }) {
+            windows[most].isHeadline = true
+        }
+        return .ok(plan: nil, windows: windows)
     }
 
-    /// One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
-    /// most used level counts.
-    private static func reading(plan: String?, quotas: [(label: String, quota: [String: Any])]) throws -> ProviderUsage {
-        var rows: [String: (used: Double, resetsAt: Date?)] = [:]
-        for (label, quota) in quotas {
-            // Protobuf JSON leaves out zero values: no fraction means nothing is left.
-            let remaining = min(max(JSONValue.number(quota["remainingFraction"]) ?? 0, 0), 1)
-            let label = shortLabel(label)
-            if let row = rows[label], row.used >= 1 - remaining { continue }
-            rows[label] = (1 - remaining, JSONValue.date(quota["resetTime"]))
+    /// 0...1, or nil when the bucket can't be read as a share. Protobuf JSON leaves out zero
+    /// values, and agy's JSON omits them too, so a missing fraction means nothing is left,
+    /// unless the bucket counts an amount instead.
+    private static func remainingFraction(_ bucket: [String: Any]) -> Double? {
+        let present = { (value: Any?) in value.flatMap { $0 is NSNull ? nil : $0 } }
+        guard let value = present(bucket["remainingFraction"] ?? bucket["remaining_fraction"]) else {
+            return present(bucket["remainingAmount"] ?? bucket["remaining_amount"]) == nil ? 0 : nil
         }
-        guard !rows.isEmpty else { throw UsageError.problem("No model quotas reported") }
-        let windows = rows
-            .sorted { $0.value.used != $1.value.used ? $0.value.used > $1.value.used : $0.key < $1.key }
-            .map { UsageWindow(id: $0.key, label: $0.key, used: $0.value.used, resetsAt: $0.value.resetsAt) }
-        return .ok(plan: plan, windows: windows)
+        // JSON true and false arrive as NSNumber too.
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        guard let fraction = JSONValue.number(value), fraction.isFinite else { return nil }
+        return min(max(fraction, 0), 1)
+    }
+
+    /// The first "groups" list that holds quota buckets.
+    private static func quotaGroups(in object: Any, depth: Int = 0) -> [[String: Any]]? {
+        guard depth < 5, let dictionary = object as? [String: Any] else { return nil }
+        if let groups = (dictionary["groups"] as? [Any])?.compactMap({ $0 as? [String: Any] }),
+           groups.contains(where: { $0["buckets"] != nil }) {
+            return groups
+        }
+        for value in dictionary.values {
+            if let groups = quotaGroups(in: value, depth: depth + 1) { return groups }
+        }
+        return nil
+    }
+
+    /// "5h" → "5-hour", "weekly" → "Weekly"; the bucket's own name otherwise.
+    private static func windowLabel(_ bucket: [String: Any]) -> String {
+        let window = ((bucket["window"] as? String) ?? (bucket["bucketId"] ?? bucket["bucket_id"] ?? bucket["id"]) as? String ?? "")
+            .lowercased()
+        if window.hasSuffix("5h") || window.contains("five") { return "5-hour" }
+        if window.hasSuffix("weekly") || window.hasSuffix("week") { return "Weekly" }
+        if window.hasSuffix("daily") || window.hasSuffix("day") { return "Daily" }
+        let name = (bucket["displayName"] ?? bucket["display_name"] ?? bucket["name"]) as? String ?? "Limit"
+        return name.replacingOccurrences(of: " Limit Remaining", with: "")
+    }
+
+    private static func order(_ window: String) -> Int {
+        ["5-hour": 0, "Daily": 1, "Weekly": 2][window] ?? 3
     }
 
     // MARK: CLI sign-in
@@ -894,14 +1040,11 @@ enum AntigravityUsage {
         let account = JSONValue.object(assist) ?? [:]
         let project = (account["cloudaicompanionProject"] as? String)
             ?? JSONValue.value(at: "cloudaicompanionProject.id", in: account) as? String
-        let plan = (JSONValue.value(at: "paidTier.name", in: account) ?? JSONValue.value(at: "currentTier.name", in: account)) as? String
         let body = (try? JSONSerialization.data(withJSONObject: project.map { ["project": $0] } ?? [:])) ?? Data("{}".utf8)
-        let data = try await UsageHTTP.get(URL(string: cloudCode + "fetchAvailableModels")!, headers: headers,
+        let data = try await UsageHTTP.get(URL(string: cloudCode + "retrieveUserQuotaSummary")!, headers: headers,
                                            method: "POST", body: body)
-        guard let root = JSONValue.object(data), let models = root["models"] as? [String: [String: Any]] else {
-            throw UsageError.problem("Usage unavailable right now")
-        }
-        return try reading(plan: plan, quotas: cliQuotas(models: models, root: root))
+        guard let root = JSONValue.object(data) else { throw UsageError.problem("Usage unavailable right now") }
+        return try reading(fromSummary: root)
     }
 
     /// A fresh access token: agy's or the app's when still valid, otherwise refreshed here
@@ -1107,34 +1250,6 @@ enum AntigravityUsage {
         defer { session.finishTasksAndInvalidate() }
         guard let (data, _) = try? await session.data(for: request), let root = JSONValue.object(data) else { return false }
         return root["error"] as? String != "invalid_client"
-    }
-
-    /// The agent's model picker (agentModelSorts) plus the Gemini tiers; every named model if
-    /// the picker isn't listed. Image, tab-completion and internal models are left out.
-    private static func cliQuotas(models: [String: [String: Any]], root: [String: Any]) -> [(label: String, quota: [String: Any])] {
-        let sorts = root["agentModelSorts"] as? [[String: Any]] ?? []
-        var ids = sorts.flatMap { ($0["groups"] as? [[String: Any]] ?? []).flatMap { $0["modelIds"] as? [String] ?? [] } }
-        var labels: [String: String] = [:]
-        let tiers = root["tieredModelIds"] as? [String: [String]] ?? [:]
-        let pro = tiers["pro"]?.first, flash = tiers["flash"]?.first
-        if let pro { labels[pro] = flash == pro ? "Gemini" : "Gemini Pro"; ids.append(pro) }
-        if let flash, flash != pro { labels[flash] = "Gemini Flash"; ids.append(flash) }
-        if sorts.isEmpty {
-            let images = Set(root["imageGenerationModelIds"] as? [String] ?? [])
-            ids += models.keys.filter { models[$0]?["displayName"] is String && !images.contains($0) }.sorted()
-        }
-        var seen = Set<String>()
-        return ids.compactMap { id in
-            guard seen.insert(id).inserted, let model = models[id], let quota = model["quotaInfo"] as? [String: Any],
-                  let label = labels[id] ?? model["displayName"] as? String else { return nil }
-            return (label, quota)
-        }
-    }
-
-    /// "Gemini 3 Pro (High)" → "Gemini 3 Pro".
-    private static func shortLabel(_ label: String) -> String {
-        guard let open = label.firstIndex(of: "(") else { return label }
-        return label[..<open].trimmingCharacters(in: .whitespaces)
     }
 
     /// Accepts the language server's self-signed certificate, and only on 127.0.0.1.
