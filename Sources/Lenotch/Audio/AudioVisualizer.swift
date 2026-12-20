@@ -24,7 +24,11 @@ final class AudioVisualizer: @unchecked Sendable {
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     private var format = AudioStreamBasicDescription()
-    private var outputListener: AudioObjectPropertyListenerBlock?
+    private lazy var outputListener = HardwareListeners { [weak self] in
+        guard let self, self.isRunning else { return }
+        self.stop()
+        self.start()
+    }
 
     /// Whether the visualizer should be running (main thread); the tap itself
     /// is started and stopped asynchronously on `controlQueue`.
@@ -196,22 +200,10 @@ final class AudioVisualizer: @unchecked Sendable {
 
     /// Rebuilds the tap when the output device changes (e.g. AirPods connect).
     private func watchOutputDevice() {
-        var address = Self.address(kAudioHardwarePropertyDefaultSystemOutputDevice)
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self, self.isRunning else { return }
-                self.stop()
-                self.start()
-            }
-        }
-        outputListener = listener
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        outputListener.set([.audio(AudioObjectID(kAudioObjectSystemObject), Self.address(kAudioHardwarePropertyDefaultSystemOutputDevice))])
     }
 
     private func unwatchOutputDevice() {
-        guard let listener = outputListener else { return }
-        var address = Self.address(kAudioHardwarePropertyDefaultSystemOutputDevice)
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
-        outputListener = nil
+        outputListener.set([])
     }
 }
