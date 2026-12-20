@@ -26,13 +26,10 @@ final class PrivacyMonitor {
     private var current = PrivacyActivity()
     /// Core Audio and CoreMediaIO report changes through property listeners, so nothing is
     /// polled: a change to any watched object schedules one re-read on the main thread.
-    private var audioListeners: [(AudioObjectID, AudioObjectPropertyAddress)] = []
-    private var cameraListeners: [(CMIOObjectID, CMIOObjectPropertyAddress)] = []
+    private lazy var listeners = HardwareListeners { [weak self] in self?.changed() }
     private var isTickScheduled = false
     /// A slow re-read in case a listener is missed (e.g. a device added while asleep).
     private var safetyTimer: Timer?
-    private lazy var audioBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.changed() }
-    private lazy var cameraBlock: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in self?.changed() }
 
     private func start() {
         rewatch()
@@ -69,51 +66,33 @@ final class PrivacyMonitor {
     }
 
     /// Listens to the process list (or default input) and every audio process and camera, so
-    /// newly started processes and devices are watched too.
+    /// newly started processes and devices are watched too. Only the difference to the last
+    /// call is registered or removed.
     private func rewatch() {
-        unwatch()
+        var targets = Set<HardwareListeners.Target>()
+        func audio(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) {
+            targets.insert(.audio(object, Self.address(selector)))
+        }
         let system = AudioObjectID(kAudioObjectSystemObject)
         if #available(macOS 14.2, *) {
-            watchAudio(system, kAudioHardwarePropertyProcessObjectList)
+            audio(system, kAudioHardwarePropertyProcessObjectList)
             for process in Self.audioObjects(system, kAudioHardwarePropertyProcessObjectList) {
-                watchAudio(process, kAudioProcessPropertyIsRunningInput)
+                audio(process, kAudioProcessPropertyIsRunningInput)
             }
         } else {
-            watchAudio(system, kAudioHardwarePropertyDefaultInputDevice)
-            if let device = Self.defaultInputDevice() { watchAudio(device, kAudioDevicePropertyDeviceIsRunningSomewhere) }
+            audio(system, kAudioHardwarePropertyDefaultInputDevice)
+            if let device = Self.defaultInputDevice() { audio(device, kAudioDevicePropertyDeviceIsRunningSomewhere) }
         }
         let cameras = CMIOObjectID(kCMIOObjectSystemObject)
-        watchCamera(cameras, CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices))
+        targets.insert(.camera(cameras, Self.cmioAddress(CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices))))
         for device in Self.cameraDevices() {
-            watchCamera(device, CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere))
+            targets.insert(.camera(device, Self.cmioAddress(CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere))))
         }
-    }
-
-    private func watchAudio(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) {
-        var address = Self.address(selector)
-        if AudioObjectAddPropertyListenerBlock(object, &address, nil, audioBlock) == noErr {
-            audioListeners.append((object, address))
-        }
-    }
-
-    private func watchCamera(_ object: CMIOObjectID, _ selector: CMIOObjectPropertySelector) {
-        var address = Self.cmioAddress(selector)
-        if CMIOObjectAddPropertyListenerBlock(object, &address, nil, cameraBlock) == noErr {
-            cameraListeners.append((object, address))
-        }
+        listeners.set(targets)
     }
 
     private func unwatch() {
-        for (object, address) in audioListeners {
-            var address = address
-            AudioObjectRemovePropertyListenerBlock(object, &address, nil, audioBlock)
-        }
-        for (object, address) in cameraListeners {
-            var address = address
-            CMIOObjectRemovePropertyListenerBlock(object, &address, nil, cameraBlock)
-        }
-        audioListeners = []
-        cameraListeners = []
+        listeners.set([])
     }
 
     private static func audioObjects(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> [AudioObjectID] {
