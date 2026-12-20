@@ -55,10 +55,12 @@ codesign --force --sign - "$SPARKLE_DEST"
 # are tied to the exact binary, so every rebuild or update would lose them.
 # Releases use the self-signed "Lenotch" certificate (imported on CI from secrets); it's
 # not trusted by the system, so it's looked up without -v. SIGN_IDENTITY=- forces ad-hoc.
+# `|| true`: with set -e, a lookup that finds nothing (e.g. CI for a fork's pull request)
+# would end the script here instead of falling back to ad-hoc.
 IDENTITY="${SIGN_IDENTITY:-$(security find-identity -p codesigning 2>/dev/null \
-  | grep -q '"Lenotch"' && echo Lenotch)}"
+  | grep -q '"Lenotch"' && echo Lenotch || true)}"
 IDENTITY="${IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
-  | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1)}"
+  | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1 || true)}"
 codesign --force --sign "${IDENTITY:--}" "$APP"
 echo "Signed with: ${IDENTITY:-ad-hoc}"
 

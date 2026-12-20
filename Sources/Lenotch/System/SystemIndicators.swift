@@ -34,8 +34,11 @@ final class SystemIndicators {
 
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var lastVolume: (level: Float, muted: Bool)?
-    private var deviceListener: AudioObjectPropertyListenerBlock?
-    private var volumeListener: AudioObjectPropertyListenerBlock?
+    private lazy var deviceListener = HardwareListeners { [weak self] in
+        guard let self, watchesVolume else { return }
+        attachToDefaultDevice()
+    }
+    private lazy var volumeListener = HardwareListeners { [weak self] in self?.volumeDidChange() }
 
     private static func address(_ selector: AudioObjectPropertySelector,
                                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
@@ -47,21 +50,15 @@ final class SystemIndicators {
     private static let muteAddress = address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput)
 
     private func startVolume() {
-        guard deviceListener == nil else { return }
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.attachToDefaultDevice() }
-        deviceListener = listener
-        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        // Both steps are safe to repeat: set() keeps what's registered, and re-attaching picks
+        // up a default device that changed while the listener was missing.
+        deviceListener.set([.audio(AudioObjectID(kAudioObjectSystemObject), Self.address(kAudioHardwarePropertyDefaultOutputDevice))])
         attachToDefaultDevice()
     }
 
     private func stopVolume() {
         detachFromDevice()
-        if let deviceListener {
-            var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, deviceListener)
-        }
-        deviceListener = nil
+        deviceListener.set([])
     }
 
     /// Follows the current output device (e.g. when AirPods connect).
@@ -75,19 +72,12 @@ final class SystemIndicators {
         device = id
         // Remember the current level so connecting a device doesn't flash the indicator.
         lastVolume = readVolume()
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.volumeDidChange() }
-        volumeListener = listener
-        var volume = Self.volumeAddress, mute = Self.muteAddress
-        AudioObjectAddPropertyListenerBlock(id, &volume, .main, listener)
-        AudioObjectAddPropertyListenerBlock(id, &mute, .main, listener)
+        volumeListener.set([.audio(id, Self.volumeAddress), .audio(id, Self.muteAddress)])
     }
 
     private func detachFromDevice() {
-        guard device != kAudioObjectUnknown, let volumeListener else { return }
-        var volume = Self.volumeAddress, mute = Self.muteAddress
-        AudioObjectRemovePropertyListenerBlock(device, &volume, .main, volumeListener)
-        AudioObjectRemovePropertyListenerBlock(device, &mute, .main, volumeListener)
-        self.volumeListener = nil
+        guard device != kAudioObjectUnknown else { return }
+        volumeListener.set([])
         device = AudioObjectID(kAudioObjectUnknown)
     }
 
