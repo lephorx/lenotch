@@ -103,9 +103,10 @@ final class MediaRemoteProvider: PlaybackProvider {
                 snapshots.forEach(self.emit)
             }
         }
-        process.terminationHandler = { [weak self] _ in
+        // The handler gets the process as its argument: capturing it would keep it alive.
+        process.terminationHandler = { [weak self] ended in
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                guard let self, self.isRunning, self.process === process else { return }
+                guard let self, self.isRunning, self.process === ended else { return }
                 self.launchStream()
             }
         }
@@ -115,6 +116,8 @@ final class MediaRemoteProvider: PlaybackProvider {
             self.process = process
         } catch {
             NSLog("Lenotch: failed to start MediaRemoteAdapter: \(error)")
+            pipe.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
         }
     }
 
