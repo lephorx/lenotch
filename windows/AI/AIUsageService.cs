@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Lenotch.Services;
 
@@ -18,8 +19,9 @@ namespace Lenotch.AI;
 /// One usage limit window, e.g. the 5-hour session or the week. `Amount` is a balance
 /// shown instead of a percentage (e.g. "$12.34"); `Used` is then 0 while the account
 /// can make requests and 1 when it can't. `Detail` adds a line in the hover bubble.
+/// `IsHeadline` shows the window in the ring instead of the first one.
 public sealed record UsageWindow(string Id, string Label, double Used, DateTime? ResetsAt,
-                                 string? Amount = null, string? Detail = null);
+                                 string? Amount = null, string? Detail = null, bool IsHeadline = false);
 
 public abstract record ProviderUsage
 {
@@ -31,7 +33,7 @@ public abstract record ProviderUsage
     public sealed record NotSetUp : ProviderUsage;
 
     public List<UsageWindow> WindowList => this is Ok ok ? ok.Windows : new List<UsageWindow>();
-    public UsageWindow? Headline => WindowList.FirstOrDefault();
+    public UsageWindow? Headline => WindowList.FirstOrDefault(window => window.IsHeadline) ?? WindowList.FirstOrDefault();
 }
 
 internal sealed class UsageException : Exception
@@ -140,27 +142,76 @@ internal static class UsageHttp
         };
     }
 
-    /// Runs a command-line tool and returns its standard output.
-    public static async Task<string?> Run(string file, string arguments)
+    /// Runs a command-line tool and returns its standard output. A tool that's still running
+    /// after `timeout` is stopped and counts as failed.
+    public static async Task<string?> Run(string file, string arguments, TimeSpan? timeout = null)
     {
         try
         {
             using var process = Process.Start(new ProcessStartInfo(file, arguments)
             {
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
+                // Not captured, so no pipe there can fill up or be held open by a child.
+                RedirectStandardError = false,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             });
             if (process == null) return null;
-            var output = await process.StandardOutput.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            return process.ExitCode == 0 ? output.Trim() : null;
+            // A tool on a deadline runs in a job with everything it starts, so the timeout can end
+            // them all: a child that keeps a pipe open would otherwise keep a read blocked.
+            using var job = timeout != null ? new ToolJob(process) : null;
+            // Closed on return, which ends a read still pending.
+            using var stdout = process.StandardOutput;
+            var output = stdout.ReadToEndAsync();
+            var work = Task.WhenAll(output, process.WaitForExitAsync());
+            if (timeout is { } limit && await Task.WhenAny(work, Task.Delay(limit)) != work)
+            {
+                job?.Kill();
+                try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+                return null;
+            }
+            await work;
+            return process.ExitCode == 0 ? output.Result.Trim() : null;
         }
         catch (Exception)
         {
             return null;
         }
+    }
+
+    /// A Windows job holding a tool and the processes it starts (they join it unless they
+    /// break away). Children started before the tool is added escape it; that window is tiny.
+    private sealed class ToolJob : IDisposable
+    {
+        private readonly IntPtr handle;
+
+        public ToolJob(Process process)
+        {
+            handle = CreateJobObject(IntPtr.Zero, null);
+            if (handle != IntPtr.Zero) AssignProcessToJobObject(handle, process.Handle);
+        }
+
+        public void Kill()
+        {
+            if (handle != IntPtr.Zero) TerminateJobObject(handle, 1);
+        }
+
+        public void Dispose()
+        {
+            if (handle != IntPtr.Zero) CloseHandle(handle);
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
     }
 
     public static JsonElement? ReadJson(string path)
@@ -797,11 +848,12 @@ public static class DeepSeekUsage
 
 // MARK: - Antigravity
 
-/// Google Antigravity: the app's local language server reports each model's remaining quota;
-/// its port and CSRF token come from the running process, so the app has to be open. Without
-/// it, the sign-in the Antigravity CLI (`agy`) or app keeps reads the same quotas from
-/// Google's Cloud Code API; Lenotch refreshes its token itself, so signing in once is
-/// enough. Otherwise the last reading stays.
+/// Google Antigravity: models share a 5-hour and a weekly limit per group (Gemini models,
+/// Claude and GPT models). `agy usage` reports them with the CLI's own sign-in; without agy,
+/// the app's local language server does (its port and CSRF token come from the running
+/// process), and otherwise Google's Cloud Code API with the sign-in agy or the app keeps.
+/// Lenotch refreshes that token itself, so signing in once is enough. Otherwise the last
+/// reading stays.
 internal static class AntigravityUsage
 {
     private static ProviderUsage? lastReading;
@@ -814,15 +866,21 @@ internal static class AntigravityUsage
 
     public static async Task<ProviderUsage> Fetch()
     {
+        if (await AgyUsage() is { } agyReading)
+        {
+            lastReading = agyReading;
+            return agyReading;
+        }
         var servers = await RunningServers();
         var ports = servers.Count > 0 ? await ListeningPorts() : new Dictionary<int, List<int>>();
+        // Unresponsive ports mustn't hold up the cloud fallback for long.
+        var deadline = DateTime.UtcNow.AddSeconds(15);
         foreach (var (pid, token) in servers)
         {
             if (!ports.TryGetValue(pid, out var list)) continue;
             foreach (var port in list)
             {
-                if (await UserStatus(port, token) is not { } root) continue;
-                var reading = Usage(root);
+                if (await QuotaSummary(port, token, deadline) is not { } reading) continue;
                 lastReading = reading;
                 return reading;
             }
@@ -845,8 +903,27 @@ internal static class AntigravityUsage
                                                         : "Antigravity is open but didn't share its usage");
     }
 
+    private static string AgyPath => UsageHttp.HomePath(".local", "bin", "agy.exe");
+
+    /// `agy usage --json`; null when agy isn't installed, signed out or didn't answer.
+    private static async Task<ProviderUsage?> AgyUsage()
+    {
+        if (!File.Exists(AgyPath) || await UsageHttp.Run(AgyPath, "usage --json", TimeSpan.FromSeconds(20)) is not { } output)
+            return null;
+        try
+        {
+            var root = UsageHttp.ParseJson(output);
+            return root.Get("status").AsString() == "SUCCESS" ? SummaryReading(root) : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     private static bool IsInstalled =>
-        Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity"))
+        File.Exists(AgyPath)
+        || Directory.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity"))
         || Directory.Exists(UsageHttp.HomePath(".gemini", "antigravity"))
         || Directory.Exists(UsageHttp.HomePath(".gemini", "antigravity-cli"));
 
@@ -889,63 +966,103 @@ internal static class AntigravityUsage
     }
 
     /// The server speaks Connect over HTTPS with a self-signed certificate (plain HTTP on some ports).
-    private static async Task<JsonElement?> UserStatus(int port, string token)
+    private static async Task<ProviderUsage?> QuotaSummary(int port, string token, DateTime deadline)
     {
         foreach (var scheme in new[] { "https", "http" })
+        foreach (var method in new[] { "GetUserQuotaSummary", "RetrieveUserQuotaSummary" })
         {
+            var left = deadline - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero) return null;
             try
             {
+                using var timeout = new CancellationTokenSource(left < TimeSpan.FromSeconds(5) ? left : TimeSpan.FromSeconds(5));
                 using var request = new HttpRequestMessage(HttpMethod.Post,
-                    $"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus");
+                    $"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}");
                 request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
                 request.Headers.TryAddWithoutValidation("X-Codeium-Csrf-Token", token);
-                request.Content = new StringContent(
-                    "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"locale\":\"en\"}}",
-                    Encoding.UTF8, "application/json");
-                using var response = await Local.SendAsync(request);
+                request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+                using var response = await Local.SendAsync(request, timeout.Token);
                 if (!response.IsSuccessStatusCode) continue;
-                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-                if (document.RootElement.Get("userStatus") is null) continue;
-                return document.RootElement.Clone();
+                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+                return SummaryReading(document.RootElement);
             }
             catch (Exception) { }
         }
         return null;
     }
 
-    private static ProviderUsage Usage(JsonElement root)
+    /// One row per group and window, e.g. "Gemini Models · 5-hour", in the order the groups
+    /// come, the 5-hour limit before the weekly one. agy writes snake_case, the servers
+    /// protobuf JSON; the groups can sit a few levels down ("command.data", "summary.response").
+    private static ProviderUsage SummaryReading(JsonElement root)
     {
-        var status = root.Get("userStatus")!.Value;
-        var plan = status.At("planStatus.planInfo.planName").AsString() ?? status.At("userTier.name").AsString();
-        var quotas = new List<(string, JsonElement)>();
-        if (status.At("cascadeModelConfigData.clientModelConfigs") is { ValueKind: JsonValueKind.Array } models)
-            foreach (var model in models.EnumerateArray())
-                if (model.Get("quotaInfo") is { } quota) quotas.Add((model.Get("label").AsString() ?? "Model", quota));
-        return Reading(plan, quotas);
+        if (QuotaGroups(root) is not { } groups) throw UsageException.Problem("No quotas reported");
+        var windows = new List<UsageWindow>();
+        foreach (var group in groups.EnumerateArray())
+        {
+            var name = (group.Get("displayName") ?? group.Get("display_name") ?? group.Get("name")).AsString() ?? "Models";
+            if (group.Get("buckets") is not { ValueKind: JsonValueKind.Array } buckets) continue;
+            var rows = buckets.EnumerateArray()
+                .Where(bucket => bucket.Get("disabled") is not { ValueKind: JsonValueKind.True })
+                .Select(bucket => (Bucket: bucket, Window: WindowLabel(bucket)))
+                .OrderBy(row => Order(row.Window));
+            foreach (var (bucket, window) in rows)
+            {
+                var bucketId = (bucket.Get("bucketId") ?? bucket.Get("bucket_id") ?? bucket.Get("id")).AsString();
+                // Not a quota bucket: it names neither itself nor its window.
+                if (bucketId == null && bucket.Get("window").AsString() == null) continue;
+                // A limit that can't be read would leave a lower one in the ring; try another source.
+                if (RemainingFraction(bucket) is not { } remaining) throw UsageException.Problem("Unreadable quota");
+                // An untouched window's reset time moves with every reading; it means nothing yet.
+                DateTime? resetsAt = null;
+                try { if (remaining < 1) resetsAt = (bucket.Get("resetTime") ?? bucket.Get("reset_time")).AsDate(); }
+                catch (ArgumentOutOfRangeException) { }
+                windows.Add(new UsageWindow(bucketId ?? $"{name}-{window}", $"{name} · {window}", 1 - remaining, resetsAt));
+            }
+        }
+        if (windows.Count == 0) throw UsageException.Problem("No quotas reported");
+        // The ring shows the limit closest to running out, whichever group or window it is.
+        var most = 0;
+        for (var index = 1; index < windows.Count; index++)
+            if (windows[index].Used > windows[most].Used) most = index;
+        windows[most] = windows[most] with { IsHeadline = true };
+        return new ProviderUsage.Ok(null, windows);
     }
 
-    /// One row per model, not per effort level ("Gemini 4 Neon (High)" and "(Low)"); the
-    /// most used level counts.
-    private static ProviderUsage Reading(string? plan, List<(string Label, JsonElement Quota)> quotas)
+    /// 0...1, or null when the bucket can't be read as a share. Protobuf JSON leaves out zero
+    /// values, and agy's JSON omits them too, so a missing fraction means nothing is left,
+    /// unless the bucket counts an amount instead.
+    private static double? RemainingFraction(JsonElement bucket)
     {
-        var rows = new Dictionary<string, (double Used, DateTime? ResetsAt)>();
-        foreach (var (fullLabel, quota) in quotas)
-        {
-            // Protobuf JSON leaves out zero values: no fraction means nothing is left.
-            var remaining = Math.Clamp(quota.Get("remainingFraction").AsNumber() ?? 0, 0, 1);
-            var label = fullLabel;
-            var open = label.IndexOf('(');
-            if (open > 0) label = label[..open].Trim();
-            if (rows.TryGetValue(label, out var row) && row.Used >= 1 - remaining) continue;
-            rows[label] = (1 - remaining, quota.Get("resetTime").AsDate());
-        }
-        if (rows.Count == 0) throw UsageException.Problem("No model quotas reported");
-        var windows = rows
-            .OrderByDescending(row => row.Value.Used).ThenBy(row => row.Key, StringComparer.Ordinal)
-            .Select(row => new UsageWindow(row.Key, row.Key, row.Value.Used, row.Value.ResetsAt))
-            .ToList();
-        return new ProviderUsage.Ok(plan, windows);
+        if ((bucket.Get("remainingFraction") ?? bucket.Get("remaining_fraction")) is not { } value)
+            return (bucket.Get("remainingAmount") ?? bucket.Get("remaining_amount")) == null ? 0 : null;
+        return ((JsonElement?)value).AsNumber() is { } fraction && double.IsFinite(fraction) ? Math.Clamp(fraction, 0, 1) : null;
     }
+
+    /// The first "groups" list that holds quota buckets.
+    private static JsonElement? QuotaGroups(JsonElement element, int depth = 0)
+    {
+        if (depth >= 5 || element.ValueKind != JsonValueKind.Object) return null;
+        if (element.Get("groups") is { ValueKind: JsonValueKind.Array } groups
+            && groups.EnumerateArray().Any(group => group.Get("buckets") != null)) return groups;
+        foreach (var property in element.EnumerateObject())
+            if (QuotaGroups(property.Value, depth + 1) is { } found) return found;
+        return null;
+    }
+
+    /// "5h" → "5-hour", "weekly" → "Weekly"; the bucket's own name otherwise.
+    private static string WindowLabel(JsonElement bucket)
+    {
+        var window = ((bucket.Get("window") ?? bucket.Get("bucketId") ?? bucket.Get("bucket_id") ?? bucket.Get("id")).AsString() ?? "")
+            .ToLowerInvariant();
+        if (window.EndsWith("5h") || window.Contains("five")) return "5-hour";
+        if (window.EndsWith("weekly") || window.EndsWith("week")) return "Weekly";
+        if (window.EndsWith("daily") || window.EndsWith("day")) return "Daily";
+        var name = (bucket.Get("displayName") ?? bucket.Get("display_name") ?? bucket.Get("name")).AsString() ?? "Limit";
+        return name.Replace(" Limit Remaining", "");
+    }
+
+    private static int Order(string window) => window switch { "5-hour" => 0, "Daily" => 1, "Weekly" => 2, _ => 3 };
 
     // MARK: CLI sign-in
 
@@ -967,12 +1084,8 @@ internal static class AntigravityUsage
             "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\"}}"));
         var account = assist.RootElement;
         var project = account.Get("cloudaicompanionProject").AsString() ?? account.At("cloudaicompanionProject.id").AsString();
-        var plan = account.At("paidTier.name").AsString() ?? account.At("currentTier.name").AsString();
         var body = project == null ? "{}" : JsonSerializer.Serialize(new Dictionary<string, string> { ["project"] = project });
-        using var document = JsonDocument.Parse(await UsageHttp.Get(CloudCode + "fetchAvailableModels", headers, HttpMethod.Post, body));
-        var root = document.RootElement;
-        if (root.Get("models") is not { ValueKind: JsonValueKind.Object } models) throw UsageException.Problem("Usage unavailable right now");
-        return Reading(plan, CliQuotas(models, root));
+        return SummaryReading(UsageHttp.ParseJson(await UsageHttp.Get(CloudCode + "retrieveUserQuotaSummary", headers, HttpMethod.Post, body)));
     }
 
     /// A fresh access token: agy's or the app's when still valid, otherwise refreshed here
@@ -1176,45 +1289,6 @@ internal static class AntigravityUsage
             return document.RootElement.Get("error").AsString() is { } error && error != "invalid_client";
         }
         catch (Exception) { return false; }
-    }
-
-    /// The agent's model picker (agentModelSorts) plus the Gemini tiers; every named model if
-    /// the picker isn't listed. Image, tab-completion and internal models are left out.
-    private static List<(string, JsonElement)> CliQuotas(JsonElement models, JsonElement root)
-    {
-        var ids = new List<string>();
-        var labels = new Dictionary<string, string>();
-        var hasSorts = false;
-        if (root.Get("agentModelSorts") is { ValueKind: JsonValueKind.Array } sorts)
-            foreach (var sort in sorts.EnumerateArray())
-            {
-                hasSorts = true;
-                if (sort.Get("groups") is not { ValueKind: JsonValueKind.Array } groups) continue;
-                foreach (var group in groups.EnumerateArray())
-                    if (group.Get("modelIds") is { ValueKind: JsonValueKind.Array } modelIds)
-                        ids.AddRange(modelIds.EnumerateArray().Select(id => id.GetString() ?? ""));
-            }
-        string? First(string tier) => root.At($"tieredModelIds.{tier}.0").AsString();
-        var pro = First("pro");
-        var flash = First("flash");
-        if (pro != null) { labels[pro] = flash == pro ? "Gemini" : "Gemini Pro"; ids.Add(pro); }
-        if (flash != null && flash != pro) { labels[flash] = "Gemini Flash"; ids.Add(flash); }
-        if (!hasSorts)
-        {
-            var images = root.Get("imageGenerationModelIds") is { ValueKind: JsonValueKind.Array } list
-                ? list.EnumerateArray().Select(id => id.GetString()).ToHashSet() : new HashSet<string?>();
-            ids.AddRange(models.EnumerateObject()
-                .Where(model => model.Value.Get("displayName").AsString() != null && !images.Contains(model.Name))
-                .Select(model => model.Name).OrderBy(name => name, StringComparer.Ordinal));
-        }
-        var quotas = new List<(string, JsonElement)>();
-        foreach (var id in ids.Distinct())
-        {
-            if (models.Get(id) is not { } model || model.Get("quotaInfo") is not { } quota) continue;
-            var label = labels.GetValueOrDefault(id) ?? model.Get("displayName").AsString();
-            if (label != null) quotas.Add((label, quota.Clone()));
-        }
-        return quotas;
     }
 
     /// Generic credentials from Windows Credential Manager (what go-keyring writes).
