@@ -150,15 +150,20 @@ private struct WelcomeScreen: View {
         VStack(spacing: 22) {
             ZStack {
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(white: 0.02), Color(white: 0.11)],
+                    .fill(LinearGradient(colors: Channel.isNightly
+                                            ? [Color(red: 0.03, green: 0.02, blue: 0.10), Color(red: 0.12, green: 0.08, blue: 0.28)]
+                                            : [Color(white: 0.02), Color(white: 0.11)],
                                          startPoint: .top, endPoint: .bottom))
-                RadialGradient(colors: [.white.opacity(glowing ? 0.10 : 0), .clear],
+                RadialGradient(colors: [(Channel.isNightly ? Channel.violet : .white).opacity(glowing ? 0.18 : 0), .clear],
                                center: .center, startRadius: 0, endRadius: 220)
                 HStack(spacing: 18) {
                     logo
-                    Text("Lenotch")
-                        .font(.system(size: 44, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Lenotch")
+                            .font(.system(size: 44, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        if Channel.isNightly { NightlyBadge(size: 13) }
+                    }
                         .opacity(showTitle ? 1 : 0)
                         .blur(radius: showTitle ? 0 : 10)
                         .offset(x: showTitle ? 0 : -16)

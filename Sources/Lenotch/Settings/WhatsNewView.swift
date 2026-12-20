@@ -30,7 +30,7 @@ struct WhatsNewView: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                                     Image(systemName: "sparkle")
                                         .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(Channel.accent)
                                     Text(Self.inline(item)).font(.system(size: 13))
                                         .fixedSize(horizontal: false, vertical: true)
                                 }

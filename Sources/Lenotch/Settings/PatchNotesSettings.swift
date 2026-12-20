@@ -40,7 +40,7 @@ struct PatchNotesSettings: View {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Image(systemName: "sparkle")
                                 .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(Channel.accent)
                             Text((try? AttributedString(markdown: item)) ?? AttributedString(item))
                                 .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
@@ -53,7 +53,7 @@ struct PatchNotesSettings: View {
                             Text("Installed")
                                 .font(.system(size: 10, weight: .semibold))
                                 .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Capsule().fill(Color.accentColor.opacity(0.2)))
+                                .background(Capsule().fill(Channel.accent.opacity(0.2)))
                         }
                     }
                 }
