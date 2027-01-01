@@ -123,3 +123,8 @@ Vendor/MediaRemoteAdapter/   BSD-3 licensed, see its LICENSE
 
 Since macOS 15.4 third-party apps can't read MediaRemote directly, so Now Playing
 runs [mediaremote-adapter](https://github.com/ungive/mediaremote-adapter) via `/usr/bin/perl`.
+
+## License
+
+Lenotch is released under the [MIT License](LICENSE). The bundled third-party code and icons
+in `Vendor/` keep their own licenses, found in each folder.
